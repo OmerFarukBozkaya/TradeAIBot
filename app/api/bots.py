@@ -32,17 +32,36 @@ class BotBody(BaseModel):
     filters: Dict[str, Any] = {}
     auto_restart: bool = True
     max_position_pct: float = 100
+    # Başlangıçta eldeki coinleri satıp nakdi sermaye yap.
+    liquidate_on_start: bool = False
+    liquidate_coins: List[str] = []
     password: Optional[str] = None
     confirm: Optional[str] = None
 
 
 class RecommendedBotsBody(BaseModel):
-    """Dashboard'dan ölçülmüş 4h kurulumunu tek tıkla oluşturma."""
+    """Dashboard'dan ölçülmüş kurulumu tek tıkla oluşturma.
+
+    ``portfolio=True`` (varsayılan): tek bot, ortak bütçe, fırsat başına
+    dağıtım. ``False``: her coin için ayrı bot (sermayenin 1/N'i).
+
+    ``max_positions`` / ``allocation_pct`` ``None`` ise **preset değeri**
+    kullanılır; verilirse kullanıcı değeri geçerlidir.
+    """
 
     cash: float = 1000.0
     mode: str = "paper"
-    risk: float = 4.0
-    prefix: str = "Trend 4h"
+    risk: Optional[float] = None
+    prefix: str = ""
+    portfolio: bool = True
+    max_positions: Optional[int] = None
+    allocation_pct: Optional[float] = None
+    wide: bool = False
+    liquidate_on_start: bool = False
+    period: str = "4h"
+    # `TrendRiderLoose`: coinin kendi EMA rejim filtresi kapalı → ~%31 daha
+    # çok işlem, üç pencerede de pozitif, ama drawdown daha yüksek.
+    aggressive: bool = False
 
 
 class PromoteBody(BaseModel):
@@ -79,50 +98,308 @@ def _builtin_label(name: str) -> str:
 
 
 # Ölçülmüş 4h kurulumu (docs/STRATEGY_4H.md). Dashboard'daki "Önerilen
-# Botlar" düğmesi bu değerlerle 8 ayrı bot oluşturur.
+# Botlar" düğmesi bu değerlerle bot oluşturur.
 RECOMMENDED_COINS = [
     "BTCUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT",
     "SUIUSDT", "ENAUSDT", "WLDUSDT", "PEPEUSDT",
 ]
-RECOMMENDED_RISK: Dict[str, Any] = {
-    "stop_atr": 3.0,
-    "trail_atr": 6.0,
-    "trail_after_pct": 10.0,
-    "breakeven_pct": 20.0,
-    "profit_exit_donchian": 10,
-    "cooldown": 5,
-    "take_profit": False,
+
+# Periyoda göre ölçülmüş kurulumlar. "Önerilen Botlar" penceresi bunlardan
+# birini seçtirir. Sayılar `docs/STRATEGY_15M.md` ve `docs/STRATEGY_4H.md`
+# içindeki ölçümlerden gelir; aynı takvim penceresinde (≈1,5 yıl) kıyaslanmıştır.
+RECOMMENDED_PRESETS: Dict[str, Dict[str, Any]] = {
+    "4h": {
+        "label": "4h — ana strateji (en iyi risk/getiri)",
+        "period": "4h",
+        "coins": RECOMMENDED_COINS,
+        "coin_list": "Trend 4h",
+        "risk": {
+            "stop_atr": 3.0,
+            "trail_atr": 6.0,
+            "trail_after_pct": 10.0,
+            "breakeven_pct": 20.0,
+            "profit_exit_donchian": 10,
+            "cooldown": 5,
+            "take_profit": False,
+        },
+        "portfolio": {
+            "max_positions": 6,
+            "allocation_pct": 16.0,
+            "min_conviction": 0.45,
+            "conviction_sizing": True,
+            "conviction_min_mult": 0.85,
+            "conviction_max_mult": 1.15,
+            "vol_targeting": True,
+            "target_atr_pct": 2.5,
+            "correlation_guard": True,
+            "max_correlation": 0.85,
+        },
+        "risk_pct": 4.0,
+        "expected": (
+            "üç pencerede +%17 / +%22 / −%5 · en kötü DD %25 · "
+            "en tutarlı periyot"
+        ),
+        "warning": "",
+    },
+    "4h-yogun": {
+        "label": "4h Yoğun — daha yüksek getiri (daha derin düşüş)",
+        "period": "4h",
+        "coins": RECOMMENDED_COINS,
+        "coin_list": "Trend 4h",
+        "risk": {
+            "stop_atr": 3.0,
+            "trail_atr": 6.0,
+            "trail_after_pct": 10.0,
+            "breakeven_pct": 20.0,
+            # Kâr korumayı 10 → 20: trendleri daha uzun tutar. Ölçümde bu tek
+            # değişiklik getiriyi +%9,8 artırdı (gerçek kenar).
+            "profit_exit_donchian": 20,
+            "cooldown": 5,
+            "take_profit": False,
+        },
+        "portfolio": {
+            # 5 pozisyon × %28 = %140 tavan; sermaye daha az atıl kalır.
+            "max_positions": 5,
+            "allocation_pct": 28.0,
+            "min_conviction": 0.45,
+            "conviction_sizing": True,
+            "conviction_min_mult": 0.85,
+            "conviction_max_mult": 1.15,
+            "vol_targeting": True,
+            "target_atr_pct": 2.5,
+            "correlation_guard": True,
+            "max_correlation": 0.85,
+        },
+        # %5 işlem riski: pozisyon başına planlı zarar daha büyük.
+        "risk_pct": 5.0,
+        "expected": (
+            "üç pencerede +%86 / +%90 / +%28 · ort +%67,8 (mevcut +%39,7) · "
+            "en kötü DD %20"
+        ),
+        "warning": (
+            "Daha yüksek getiri ama daha derin düşüş: işlem riski %5, "
+            "5 pozisyon × %28. Ölçümde getirinin bir kısmı kaldıraçtan geliyor; "
+            "2022 gibi uzun ayı yılında mevcut yapıdan daha çok kaybeder "
+            "(−%12 vs −%6). Yalnızca drawdown'a tahammülünüz varsa kullanın."
+        ),
+    },
+    "4h-seckin": {
+        "label": "4h Seçkin — 16 coin, Donchian 30 (yeni en iyi)",
+        "period": "4h",
+        "coins": [
+            "INJUSDT", "PEPEUSDT", "RNDRUSDT", "SOLUSDT", "ADAUSDT",
+            "XRPUSDT", "ALGOUSDT", "BTCUSDT", "AVAXUSDT", "SUIUSDT",
+            "VETUSDT", "SEIUSDT", "WLDUSDT", "ENAUSDT", "DOGEUSDT",
+            "SANDUSDT",
+        ],
+        "coin_list": "Trend 4h Seçkin",
+        "risk": {
+            "stop_atr": 3.0,
+            "trail_atr": 6.0,
+            "trail_after_pct": 10.0,
+            "breakeven_pct": 20.0,
+            # Donchian 30: trendleri daha uzun tutar. Ölçümde 20 → 30
+            # geçişi ortalamayı +%8,9 artırdı (gerçek kenar, kaldıraç değil).
+            "profit_exit_donchian": 30,
+            "cooldown": 5,
+            "take_profit": False,
+        },
+        "portfolio": {
+            # 12 pozisyon × %12 özkaynak: sermaye daha çok çalışır, aynı anda
+            # 12 fırsat değerlendirilir. Ölçümde ortalama yatırım %40'a çıktı.
+            "max_positions": 12,
+            "allocation_pct": 12.0,
+            "min_conviction": 0.45,
+            "conviction_sizing": True,
+            "conviction_min_mult": 0.85,
+            "conviction_max_mult": 1.15,
+            "vol_targeting": True,
+            "target_atr_pct": 2.5,
+            "correlation_guard": True,
+            "max_correlation": 0.85,
+        },
+        "risk_pct": 5.0,
+        "expected": (
+            "2022 %0 · 2023 +%169 · 2024 +%204 · 2025 +%19 "
+            "· ort +%98,0 · DD %37"
+        ),
+        "warning": (
+            "12 pozisyon × %12: drawdown %37. Coin seçimi geçmiş veriye "
+            "dayanır (seçim yanlılığı). Sermayenin bir kısmıyla deneyin."
+        ),
+    },
+    "2h": {
+        "label": "2h — deneysel (pencereler arası tutarsız)",
+        "period": "2h",
+        "coins": RECOMMENDED_COINS,
+        "coin_list": "Trend 4h",
+        "risk": {
+            "stop_atr": 3.0,
+            "trail_atr": 5.0,
+            "trail_after_pct": 8.0,
+            "breakeven_pct": 15.0,
+            "profit_exit_donchian": 10,
+            "cooldown": 5,
+            "take_profit": False,
+        },
+        "portfolio": {
+            "max_positions": 6,
+            "allocation_pct": 16.0,
+            "min_conviction": 0.6,
+            "conviction_sizing": True,
+            "conviction_min_mult": 0.85,
+            "conviction_max_mult": 1.15,
+            "vol_targeting": True,
+            "target_atr_pct": 2.0,
+            "correlation_guard": True,
+            "max_correlation": 0.85,
+        },
+        "risk_pct": 2.0,
+        "expected": (
+            "üç pencerede +%20 / +%6 / −%22 · en kötü DD %27 · "
+            "4h'nin yarısı kadar işlem"
+        ),
+        "warning": (
+            "Deneysel: aynı tarih aralığında üç pencerede tutarsız sonuç verdi "
+            "(+%20, +%6, −%22). Tek başına ana strateji yapmayın; 4h ile birlikte "
+            "küçük pay ayırın."
+        ),
+    },
+    "1h": {
+        "label": "1h — yüksek sıklık (kenar var, maliyet yiyor)",
+        "period": "1h",
+        "coins": RECOMMENDED_COINS,
+        "coin_list": "Trend 4h",
+        "risk": {
+            "stop_atr": 3.0,
+            "trail_atr": 5.0,
+            "trail_after_pct": 6.0,
+            "breakeven_pct": 12.0,
+            "profit_exit_donchian": 10,
+            "cooldown": 8,
+            "take_profit": False,
+        },
+        "portfolio": {
+            "max_positions": 5,
+            "allocation_pct": 20.0,
+            "min_conviction": 0.65,
+            "conviction_sizing": True,
+            "conviction_min_mult": 0.85,
+            "conviction_max_mult": 1.15,
+            "vol_targeting": True,
+            "target_atr_pct": 1.2,
+            "correlation_guard": True,
+            "max_correlation": 0.85,
+        },
+        "risk_pct": 1.0,
+        "expected": (
+            "üç pencerede −%6 / +%26 / −%11 · en kötü DD %32 · "
+            "~2 günde bir işlem"
+        ),
+        "warning": (
+            "Pencereler arası tutarsız: +%26 ile −%11 arasında savruluyor "
+            "(komisyon kenarı yiyor). Tek başına kullanmayın."
+        ),
+    },
+    "15m": {
+        "label": "15m — deneysel (maliyet nedeniyle negatif)",
+        "period": "15m",
+        "coins": [
+            "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT",
+            "BNBUSDT", "DOGEUSDT", "ADAUSDT", "LINKUSDT",
+        ],
+        "coin_list": "",
+        "risk": {
+            "stop_atr": 3.0,
+            "trail_atr": 5.0,
+            "trail_after_pct": 5.0,
+            "breakeven_pct": 12.0,
+            "profit_exit_donchian": 10,
+            "cooldown": 8,
+            "take_profit": False,
+        },
+        "portfolio": {
+            "max_positions": 4,
+            "allocation_pct": 25.0,
+            "min_conviction": 0.6,
+            "conviction_sizing": True,
+            "conviction_min_mult": 0.85,
+            "conviction_max_mult": 1.15,
+            "vol_targeting": True,
+            "target_atr_pct": 0.6,
+            "correlation_guard": True,
+            "max_correlation": 0.85,
+        },
+        "risk_pct": 1.0,
+        "expected": (
+            "üç pencerede −%43 / −%41 / −%21 · en kötü DD %54 · "
+            "~11 saatte bir işlem"
+        ),
+        "warning": (
+            "UYARI: aynı tarih aralığında üç pencerede de negatif (−%43, −%41, "
+            "−%21). İşlem maliyeti (~%0,3 gidiş-dönüş) tüm kenarı yiyor. "
+            "Sadece test modunda çalıştırın."
+        ),
+    },
 }
 
 
-def _recommended_coins() -> tuple[List[str], Optional[Dict[str, Any]]]:
-    """`Trend 4h` listesini kullanır; yoksa ölçülen sabit listeye düşer."""
-    for item in coin_lists.list_lists():
-        if item["name"] == "Trend 4h" and not item.get("builtin"):
-            meta = {"id": item["id"], "name": item["name"], "count": item["count"]}
-            return list(item["coins"]), meta
-    return list(RECOMMENDED_COINS), None
+def _recommended_coins(
+    preset_key: str = "4h", wide: bool = False
+) -> tuple[List[str], Optional[Dict[str, Any]]]:
+    """Preset anahtarına göre coin listesi.
+
+    ``4h``/``2h``/``1h``/``4h-seckin`` → preset'in ``coin_list``'i,
+    ``15m`` → kendi ölçülmüş 8 coini (kayıtlı liste kullanılmaz).
+
+    Yalnızca **istenen** liste aranır. Kayıtlı liste yoksa preset'in sabit
+    coinlerine düşülür — sessizce başka bir listeye (ör. 16 coinlik preset'in
+    8 coine inmesi) geçilmez; bu yanıltıcı olurdu.
+    """
+    preset = RECOMMENDED_PRESETS.get(preset_key) or RECOMMENDED_PRESETS["4h"]
+    wanted = preset.get("coin_list") or ""
+    if wide and preset_key in {"4h", "2h", "1h"}:
+        wanted = "Trend 4h Geniş"
+    if wanted:
+        for item in coin_lists.list_lists():
+            if item["name"] == wanted and not item.get("builtin"):
+                meta = {
+                    "id": item["id"],
+                    "name": item["name"],
+                    "count": item["count"],
+                }
+                return list(item["coins"]), meta
+    return list(preset["coins"]), None
 
 
 def _recommended_config(
-    coin: str, cash: float, risk: Dict[str, Any]
+    coins: List[str],
+    cash: float,
+    risk: Dict[str, Any],
+    coin_meta: Optional[Dict[str, Any]] = None,
+    period: str = "4h",
+    strategy: str = "TrendRider",
+    filters: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    return {
-        "period": "4h",
+    config: Dict[str, Any] = {
+        "period": period,
         "strategies": [
             {
                 "type": "builtin",
-                "name": "TrendRider",
-                "label": _builtin_label("TrendRider"),
+                "name": strategy,
+                "label": _builtin_label(strategy),
             }
         ],
-        "coins": [coin],
+        "coins": list(coins),
         "cash": round(float(cash), 8),
         "asset_class": "crypto",
         "risk": risk,
-        "filters": {"btc_regime": True},
+        "filters": dict(filters or {"btc_regime": True}),
         "max_position_pct": 100,
     }
+    if coin_meta:
+        config["coin_list"] = coin_meta
+    return config
 
 
 def _bot_config(body: BotBody) -> Dict[str, Any]:
@@ -257,6 +534,12 @@ def _bot_config(body: BotBody) -> Dict[str, Any]:
         "filters": body.filters,
         "max_position_pct": body.max_position_pct,
     }
+    if body.liquidate_on_start:
+        config["liquidate_on_start"] = True
+        if body.liquidate_coins:
+            config["liquidate_coins"] = [
+                str(c).strip().upper() for c in body.liquidate_coins if str(c).strip()
+            ]
     if risk_warnings:
         config["risk_warnings"] = risk_warnings
     if coin_list_meta:
@@ -361,40 +644,61 @@ def _serialize(bot: Dict[str, Any]) -> Dict[str, Any]:
     fee = float(settings.PAPER_FEE or 0.001)
     if item.get("mode") == "live":
         fee = float(item["config"].get("fee") or fee)
-    position = _live_position(
-        state.get("position"),
-        item["config"].get("risk"),
-        fee=fee,
-        period=str(item["config"].get("period") or item.get("period") or ""),
-    )
+    risk_cfg = item["config"].get("risk")
+    period_text = str(item["config"].get("period") or item.get("period") or "")
+    # Çoklu pozisyon: hepsi ayrı ayrı zenginleştirilir, kart için toplamlar
+    # hesaplanır. `position` alanı eski arayüz için birincil pozisyonu taşır.
+    raw_positions = state.get("positions")
+    if not isinstance(raw_positions, dict) or not raw_positions:
+        raw_positions = {}
+        legacy = state.get("position")
+        if isinstance(legacy, dict) and legacy.get("coin"):
+            raw_positions = {str(legacy["coin"]): legacy}
+    positions = [
+        enriched
+        for enriched in (
+            _live_position(pos, risk_cfg, fee=fee, period=period_text)
+            for pos in raw_positions.values()
+        )
+        if enriched
+    ]
+    position = positions[0] if positions else None
     money = _money_pnl(item["id"], fee)
     realized_state = float(state.get("total_realized_pnl") or 0)
 
-    # Açık pozisyon: alış maliyeti (komisyon dahil) ve satarsan eline geçecek
-    # net değer. K/Z **net** hesaplanır ki "anlık" ile "toplam" birbirini tutsun.
-    pos_qty = 0.0
-    pos_price = 0.0
-    pos_entry = 0.0
-    pos_market = 0.0
+    # Açık pozisyonlar: alış maliyeti (komisyon dahil) ve satarsan eline
+    # geçecek net değer. K/Z **net** hesaplanır ki "anlık" ile "toplam"
+    # birbirini tutsun.
     open_cost = 0.0
     open_net = 0.0
-    if position:
-        pos_qty = float(position.get("quantity") or 0)
-        pos_price = float(position.get("last_price") or position.get("entry_price") or 0)
-        pos_entry = float(position.get("entry_price") or 0)
-        pos_market = pos_qty * pos_price
-        open_cost = pos_qty * pos_entry * (1 + fee)
-        open_net = pos_qty * pos_price * (1 - fee)
-    unrealized = (open_net - open_cost) if position else 0.0
+    pos_market = 0.0
+    unrealized_gross = 0.0
+    position_fees = 0.0
+    for pos in positions:
+        qty = float(pos.get("quantity") or 0)
+        entry_price = float(pos.get("entry_price") or 0)
+        last = float(pos.get("last_price") or entry_price or 0)
+        open_cost += qty * entry_price * (1 + fee)
+        open_net += qty * last * (1 - fee)
+        pos_market += qty * last
+        unrealized_gross += (last - entry_price) * qty
+        position_fees += qty * entry_price * fee + qty * last * fee
+    pos_qty = sum(float(p.get("quantity") or 0) for p in positions)
+    pos_price = pos_market / pos_qty if pos_qty else 0.0
+    # Ortalama giriş **komisyonsuz** olmalı: brüt yüzde, fiyat farkının
+    # gerçek maliyete oranıdır (kullanıcı 100 → 110'da +%10 görür).
+    entry_notional = sum(
+        float(p.get("quantity") or 0) * float(p.get("entry_price") or 0)
+        for p in positions
+    )
+    pos_entry = entry_notional / pos_qty if pos_qty else 0.0
+    unrealized = (open_net - open_cost) if positions else 0.0
     # Fiyat farkından doğan (komisyon öncesi) kâr/zarar: kullanıcı güncel
     # fiyatla alış fiyatını kıyasladığında gördüğü sayı budur.
-    unrealized_gross = (pos_price - pos_entry) * pos_qty if position else 0.0
     unrealized_gross_pct = (
-        (pos_price / pos_entry - 1) * 100 if (position and pos_entry > 0) else 0.0
-    )
-    # Pozisyon için ödenen/ödenecek komisyon (giriş + tahmini çıkış).
-    position_fees = (
-        (pos_qty * pos_entry * fee) + (pos_qty * pos_price * fee) if position else 0.0
+        unrealized_gross / (pos_qty * pos_entry) * 100
+        if (positions and pos_qty > 0 and pos_entry > 0)
+        else 0.0
     )
 
     if money is not None and (initial > 0 or money["bought"] > 0):
@@ -432,8 +736,12 @@ def _serialize(bot: Dict[str, Any]) -> Dict[str, Any]:
         # dosyası hiç yoksa (yeni/kopya bot) nakit "bilinmiyor" kalır.
         "cash": round(max(cash, 0.0), 4) if state.get("cash") is not None else None,
         "position": position,
+        # Çoklu pozisyon (dinamik dağıtım) botları için tam liste.
+        "positions": positions,
+        "position_count": len(positions),
+        "max_positions": (risk_cfg or {}).get("max_positions"),
         "total_realized_pnl": round(realized, 4),
-        "unrealized_pnl": round(unrealized, 4) if position else None,
+        "unrealized_pnl": round(unrealized, 4) if positions else None,
         "equity": round(equity, 4),
         "initial_cash": round(capital, 4) if capital else None,
         "total_pnl": round(total_pnl, 4),
@@ -442,18 +750,19 @@ def _serialize(bot: Dict[str, Any]) -> Dict[str, Any]:
         # Açık pozisyonun kendi K/Z'si. Kartta **brüt** (fiyat farkı) ana sayı,
         # komisyon dahil net ise alt bilgi olarak gösterilir; böylece güncel
         # fiyat − alış fiyatı kıyaslaması birebir tutar.
-        "position_pnl": round(unrealized, 4) if position else None,
+        "position_pnl": round(unrealized, 4) if positions else None,
         "position_pnl_pct": (
-            round(unrealized / open_cost * 100, 2) if (position and open_cost > 0) else None
+            round(unrealized / open_cost * 100, 2) if (positions and open_cost > 0) else None
         ),
-        "position_pnl_gross": round(unrealized_gross, 4) if position else None,
-        "position_pnl_gross_pct": round(unrealized_gross_pct, 2) if position else None,
-        "position_fees": round(position_fees, 4) if position else None,
+        "position_pnl_gross": round(unrealized_gross, 4) if positions else None,
+        "position_pnl_gross_pct": round(unrealized_gross_pct, 2) if positions else None,
+        "position_fees": round(position_fees, 4) if positions else None,
         "total_pnl_gross": round(realized + unrealized_gross, 4),
         "commission_total": round(realized + unrealized_gross - total_pnl, 4),
-        "position_cost": round(open_cost, 4) if position else None,
-        "position_value": round(pos_market, 4) if position else None,
-        "position_net_value": round(open_net, 4) if position else None,
+        "position_cost": round(open_cost, 4) if positions else None,
+        "position_value": round(pos_market, 4) if positions else None,
+        "position_net_value": round(open_net, 4) if positions else None,
+        "pending_exits": state.get("pending_exits") or {},
         "fee_pct": round(fee * 100, 3),
         "pnl_source": "trades" if money is not None else "state",
         "trade_count": state.get("trade_count"),
@@ -595,10 +904,14 @@ def list_bots():
     coins = []
     for bot in bots:
         state = bot_state.load_state(bot["id"]) or {}
-        position = state.get("position") or {}
-        coin = str(position.get("coin") or "").strip().upper()
-        if coin and coin not in coins:
-            coins.append(coin)
+        raw = state.get("positions")
+        if not isinstance(raw, dict) or not raw:
+            legacy = state.get("position")
+            raw = {legacy.get("coin"): legacy} if isinstance(legacy, dict) else {}
+        for position in raw.values():
+            coin = str((position or {}).get("coin") or "").strip().upper()
+            if coin and coin not in coins:
+                coins.append(coin)
     if coins:
         try:
             live_prices.prices(coins)
@@ -637,6 +950,71 @@ async def create_bot(body: BotBody):
     return _serialize(db.row("SELECT * FROM bots WHERE id=?", (bot_id,)))
 
 
+@router.get("/holdings")
+async def exchange_holdings(coins: str = ""):
+    """Borsadaki mevcut coinleri ve güncel USDT değerlerini döndürür.
+
+    Panel bunu "elimde şu coinler var, satıp nakitle başla" seçeneğini
+    göstermek için kullanır. API anahtarı yoksa/geçersizse **hata değil**,
+    boş liste + açıklama döner: panelde bot kurulumu engellenmemeli.
+    """
+    from app import holdings as holdings_rules
+
+    wanted = [c.strip().upper() for c in (coins or "").split(",") if c.strip()]
+    try:
+        from core import Binance
+
+        client = Binance()
+        payload = client.client.get_account()["balances"]
+    except Exception as exc:  # noqa: BLE001 - anahtar yoksa panel bilgilendirilir
+        return {
+            "available": False,
+            "reason": f"Borsa bakiyesi okunamadı: {exc}",
+            "holdings": [],
+            "total_usdt": 0.0,
+        }
+
+    balances: Dict[str, Dict[str, float]] = {}
+    for item in payload:
+        try:
+            balances[str(item["asset"]).upper()] = {
+                "free": float(item["free"]),
+                "locked": float(item["locked"]),
+            }
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    candidates = [key for key, value in balances.items()
+                  if float(value.get("free") or 0) + float(value.get("locked") or 0) > 0]
+    price_coins = [
+        holdings_rules.coin_of(asset) for asset in candidates
+    ]
+    prices: Dict[str, float] = {}
+    try:
+        prices = live_prices.prices(price_coins) or {}
+    except Exception:  # noqa: BLE001
+        prices = {}
+
+    rows = holdings_rules.spot_holdings(
+        balances, prices, coins=wanted or None
+    )
+    usdt = float((balances.get("USDT") or {}).get("free", 0.0))
+    return {
+        "available": True,
+        "cash_usdt": round(usdt, 2),
+        "holdings": rows,
+        "total_usdt": holdings_rules.total_value(rows),
+        "sellable": [
+            {
+                "coin": row["coin"],
+                "quantity": row["sell_quantity"],
+                "value_usdt": row["value_usdt"],
+            }
+            for row in holdings_rules.liquidation_targets(rows)
+        ],
+    }
+
+
 @router.post("/recommended")
 async def create_recommended_bots(body: RecommendedBotsBody):
     """Ölçülmüş 4h kurulumuyla **8 ayrı bot** oluşturur.
@@ -649,47 +1027,143 @@ async def create_recommended_bots(body: RecommendedBotsBody):
     mode = (body.mode or "paper").lower()
     if mode not in {"paper", "live"}:
         raise HTTPException(400, "Mod paper veya live olmalı")
+
+    preset_key = str(body.period or "4h").strip().lower()
+    preset = RECOMMENDED_PRESETS.get(preset_key)
+    if not preset:
+        raise HTTPException(
+            400,
+            "Desteklenen kurulumlar: " + ", ".join(sorted(RECOMMENDED_PRESETS)),
+        )
+    # Preset anahtarı ile **gerçek işlem periyodu** farklı olabilir
+    # (ör. "4h-yogun" preset'i 4h periyodunda çalışır).
+    period = str(preset.get("period") or "4h")
     if mode == "live":
         _live_gate()
 
-    coins, _meta = _recommended_coins()
+    coins, coin_meta = _recommended_coins(preset_key=preset_key, wide=body.wide)
     if not coins:
         raise HTTPException(400, "Önerilen coin listesi boş")
 
     try:
         cash = float(body.cash)
-        risk_pct = float(body.risk)
-    except (TypeError, ValueError):
-        raise HTTPException(400, "Sermaye ve risk sayı olmalı")
-    min_cash = len(coins) * 5  # borsa minimum emir tutarı (~5 USDT) altına düşmesin
-    if cash < min_cash:
-        raise HTTPException(
-            400, f"Sermaye en az {min_cash} USDT olmalı (bot başına 5 USDT)"
+        risk_pct = float(preset["risk_pct"] if body.risk is None else body.risk)
+        max_positions = int(
+            preset["portfolio"]["max_positions"]
+            if body.max_positions is None else body.max_positions
         )
+        allocation = float(
+            preset["portfolio"]["allocation_pct"]
+            if body.allocation_pct is None else body.allocation_pct
+        )
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Sermaye, risk ve pozisyon sayısı sayı olmalı")
     if not 0.1 <= risk_pct <= 8:
         raise HTTPException(400, "İşlem riski %0,1 – %8 aralığında olmalı")
 
+    if body.portfolio:
+        # Tek bot, ortak bütçe: minimum tutar tek işlem içindir (5 USDT).
+        # Başlangıçta coin satılacaksa sermaye satıştan geleceği için 0 kabul.
+        if cash < 20 and not body.liquidate_on_start:
+            raise HTTPException(
+                400, "Portföy botu için sermaye en az 20 USDT olmalı "
+                     "(veya 'elimdeki coinleri sat' seçin)"
+            )
+        max_positions = max(1, min(max_positions, len(coins), 20))
+        allocation = max(2.0, min(allocation, 100.0))
+    else:
+        min_cash = len(coins) * 5
+        if cash < min_cash and not body.liquidate_on_start:
+            raise HTTPException(
+                400, f"Sermaye en az {min_cash} USDT olmalı (bot başına 5 USDT) "
+                     "veya 'elimdeki coinleri sat' seçin"
+            )
+
+    # Strateji seçimi: agresif mod coinin kendi rejim filtresini kaldırır.
+    # BTC rejim filtresi her durumda açık kalır (ayı piyasasında alım yok).
+    strategy_name = "TrendRiderLoose" if body.aggressive else "TrendRider"
+
     # Strateji gerçekten kurulabiliyor mu? (kod güncellemelerinde erken uyarı)
     try:
-        build_evaluator({"type": "builtin", "name": "TrendRider"})
+        build_evaluator({"type": "builtin", "name": strategy_name})
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(400, f"TrendRider yüklenemedi: {exc}")
+        raise HTTPException(400, f"{strategy_name} yüklenemedi: {exc}")
 
     from app import risk as risk_rules
 
     risk_block: Dict[str, Any] = {
-        **RECOMMENDED_RISK,
+        **preset["risk"],
         "risk_per_trade_pct": risk_pct,
     }
+    if body.portfolio:
+        risk_block.update(
+            {
+                **preset["portfolio"],
+                "max_positions": max_positions,
+                "allocation_pct": allocation,
+            }
+        )
     if mode == "live":
         risk_block["daily_loss_limit_pct"] = 3.0
-    risk, warnings = risk_rules.normalize_risk(risk_block, "4h")
+    risk, warnings = risk_rules.normalize_risk(risk_block, period)
 
-    prefix = str(body.prefix or "").strip()[:60] or "Trend 4h"
-    per_bot = cash / len(coins)
+    prefix = str(body.prefix or "").strip()[:60] or (
+        f"Trend {period}" + (" Yoğun" if preset_key.endswith("-yogun") else "")
+    )
     created: List[Dict[str, str]] = []
     skipped: List[str] = []
 
+    if body.portfolio:
+        # Tek bot: coinleri tek pozisyonla değil, dinamik dağıtımla çalıştırır.
+        name = f"{prefix} · portföy"
+        if body.aggressive:
+            name = f"{prefix} · portföy (agresif)"
+        existing = db.row("SELECT id FROM bots WHERE name=?", (name,))
+        if existing:
+            skipped.append(name)
+        else:
+            bot_id = f"bot_{uuid.uuid4().hex[:10]}"
+            now = db.utcnow()
+            config = _recommended_config(
+                coins, cash, risk, coin_meta, period=period,
+                strategy=strategy_name, filters=preset.get("filters"),
+            )
+            if body.liquidate_on_start:
+                config["liquidate_on_start"] = True
+            if warnings:
+                config["risk_warnings"] = list(warnings)
+            db.execute(
+                "INSERT INTO bots(id,name,type,mode,period,config_json,status,"
+                "auto_restart,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    bot_id, name, "trade", mode, period,
+                    json.dumps(config, ensure_ascii=False),
+                    "stopped", 1, now, now,
+                ),
+            )
+            db.log_event(
+                bot_id,
+                f"Önerilen {period} kurulumuyla oluşturuldu ({mode}, risk %{risk_pct:g}, "
+                f"{max_positions} pozisyon, işlem başına %{allocation:g}"
+                + (", agresif: coin rejim filtresi kapalı" if body.aggressive else "")
+                + ")",
+                "info",
+            )
+            created.append({"id": bot_id, "name": name, "coin": "PORTFOLIO"})
+        return {
+            "mode": mode,
+            "period": period,
+            "portfolio": True,
+            "aggressive": bool(body.aggressive),
+            "strategy": strategy_name,
+            "coins": coins,
+            "per_bot": round(cash, 8),
+            "risk": risk,
+            "created": created,
+            "skipped": skipped,
+        }
+
+    per_bot = cash / len(coins)
     for coin in coins:
         name = f"{prefix} · {coin}"
         if db.row("SELECT id FROM bots WHERE name=?", (name,)):
@@ -697,27 +1171,36 @@ async def create_recommended_bots(body: RecommendedBotsBody):
             continue
         bot_id = f"bot_{uuid.uuid4().hex[:10]}"
         now = db.utcnow()
-        config = _recommended_config(coin, per_bot, risk)
+        config = _recommended_config(
+            [coin], per_bot, risk, period=period, strategy=strategy_name,
+            filters=preset.get("filters"),
+        )
+        if body.liquidate_on_start:
+            config["liquidate_on_start"] = True
         if warnings:
             config["risk_warnings"] = list(warnings)
         db.execute(
             "INSERT INTO bots(id,name,type,mode,period,config_json,status,"
             "auto_restart,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
             (
-                bot_id, name, "trade", mode, "4h",
+                bot_id, name, "trade", mode, period,
                 json.dumps(config, ensure_ascii=False),
                 "stopped", 1, now, now,
             ),
         )
         db.log_event(
             bot_id,
-            f"Önerilen 4h kurulumuyla oluşturuldu ({mode}, risk %{risk_pct:g})",
+            f"Önerilen {period} kurulumuyla oluşturuldu ({mode}, risk %{risk_pct:g})",
             "info",
         )
         created.append({"id": bot_id, "name": name, "coin": coin})
 
     return {
         "mode": mode,
+        "period": period,
+        "portfolio": False,
+        "aggressive": bool(body.aggressive),
+        "strategy": strategy_name,
         "coins": coins,
         "per_bot": round(per_bot, 8),
         "risk": risk,
@@ -884,9 +1367,15 @@ async def sell_position(bot_id: str, body: Optional[SellBody] = None):
     if not bot:
         raise HTTPException(404, "Bot bulunamadı")
     state = bot_state.load_state(bot_id) or {}
-    position = state.get("position")
-    if not position:
+    positions = state.get("positions")
+    if not isinstance(positions, dict) or not positions:
+        positions = {}
+        legacy = state.get("position")
+        if isinstance(legacy, dict) and legacy.get("coin"):
+            positions = {str(legacy["coin"]): legacy}
+    if not positions:
         raise HTTPException(400, "Açık pozisyon yok")
+    position = next(iter(positions.values()))
     if body and body.password:
         _require_password(body.password)
 
@@ -904,8 +1393,13 @@ async def sell_position(bot_id: str, body: Optional[SellBody] = None):
         "queued": True,
         "started": not running,
         "coin": position.get("coin"),
+        "coin_count": len(positions),
         "quantity": position.get("quantity"),
-        "note": "Satış birkaç saniye içinde uygulanır; sonuç kartta ve loglarda görünür.",
+        "note": (
+            f"{len(positions)} pozisyon satılacak; sonuç kartta ve loglarda görünür."
+            if len(positions) > 1
+            else "Satış birkaç saniye içinde uygulanır; sonuç kartta ve loglarda görünür."
+        ),
     }
 
 
@@ -951,8 +1445,8 @@ async def switch_mode(bot_id: str, body: ModeBody):
                 "Binance kripto sembolleriyle çalışır. Test modunu kullanın.",
             )
         state = bot_state.load_state(bot_id) or {}
-        if state.get("position"):
-            raise HTTPException(400, "Açık pozisyon varken canlıya geçilemez. Önce pozisyonu kapatın.")
+        if state.get("positions") or state.get("position"):
+            raise HTTPException(400, "Açık pozisyon varken canlıya geçilemez. Önce pozisyonları kapatın.")
     was_running = bot["status"] in {"running", "stopping"}
     if was_running:
         supervisor.stop(bot_id)

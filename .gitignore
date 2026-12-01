@@ -31,3 +31,6 @@ key.pem
 # AI model çıktıları
 scaler.pkl
 tradeai_model.keras
+
+# Ölçüm / tarama çıktıları (repo kökünde üretilen geçici JSON'lar)
+/*.json

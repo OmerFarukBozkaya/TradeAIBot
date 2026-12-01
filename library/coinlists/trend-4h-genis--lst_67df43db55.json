@@ -1,0 +1,24 @@
+{
+  "kind": "coinlist",
+  "schema": 1,
+  "id": "lst_67df43db55",
+  "name": "Trend 4h Geniş",
+  "coins": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "ZECUSDT",
+    "PORTALUSDT",
+    "XRPUSDT",
+    "BNBUSDT",
+    "NEARUSDT",
+    "UNIUSDT",
+    "TRXUSDT",
+    "DOGEUSDT",
+    "SUIUSDT",
+    "LTCUSDT",
+    "ENAUSDT",
+    "LINKUSDT",
+    "ADAUSDT"
+  ]
+}

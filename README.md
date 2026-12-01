@@ -500,9 +500,66 @@ eşiği aşarken birincil RSI'ın üst bandı geçmesiyle; satım sinyali simetr
 ## Bot Oluşturma
 
 Botlar sayfasındaki **Önerilen Botlar** düğmesi, ölçülmüş 4h trend kurulumunu
-(TrendRider + BTC rejim filtresi + 8 coin) tek tıkla kurar: başlangıç
-sermayesini sorar, sermayeyi 8 bot arasında böler ve botları durdurulmuş
-olarak oluşturur. Ayrıntılar: [docs/STRATEGY_4H.md](docs/STRATEGY_4H.md).
+(TrendRider + BTC rejim filtresi) tek tıkla kurar: başlangıç sermayesini sorar
+ve botu durdurulmuş olarak oluşturur. Varsayılan **tek portföy botu**:
+
+- Bütçe coinlere önceden bölünmez; yalnızca sinyal gelen fırsatlara paylaştırılır.
+- Aynı anda en fazla `max_positions` pozisyon, her biri özkaynağın
+  `allocation_pct` kadarı.
+- İşlem öncesi **inanç puanı** (ADX, hacim, BTC'ye göre göreli güç, trend
+  dizilimi) ve **ödül/risk** hesaplanır; zayıf sinyal açılmaz, güçlü sinyalde
+  pozisyon hafifçe büyür.
+- **Oynaklık hedefleme**: sakin coinde büyük, çok oynak coinde küçük pozisyon.
+- **Korelasyon koruması**: açık pozisyonlarla aşırı korele coin açılmaz.
+
+Ayrıntılar, Monte Carlo dayanıklılık tablosu ve walk-forward sonucu:
+[docs/STRATEGY_4H.md](docs/STRATEGY_4H.md).
+
+**Daha sık işlem mi istiyorsunuz?** 4h trend takibinde işlem seyrektir
+(~4-7 günde bir). Ne yazık ki sıklığı artırmak kârı artırmıyor: **aynı tarih
+aralığında** yapılan üç pencereli ölçümde 15m her pencerede negatif, 1h ve 2h
+pencereler arasında savruluyor, en tutarlı periyot 4h çıktı. Sayılar ve maliyet
+kanıtı: [docs/STRATEGY_15M.md](docs/STRATEGY_15M.md).
+
+> Canlıda işlem riskini **%1–%2** ile başlatın. Ölçümde %4 riskte en kötü %5
+> senaryoda drawdown %69'a çıkıyor.
+
+**Nakit yok, coin var mı?** Bot formundaki (veya “Önerilen Botlar”
+penceresindeki) **“Elimdeki coinleri başlangıçta sat”** seçeneğini işaretleyin;
+bot başlarken bu botun coinlerini satıp nakdi sermaye yapar. Panel, satıştan
+gelecek tahmini tutarı önceden gösterir.
+
+**Daha yüksek getiri mi istiyorsunuz?** Önerilen Botlar → **4h Seçkin**
+(16 kaliteli coin, 12 eşzamanlı pozisyon × %12, Donchian 30 kâr koruması).
+Ölçüm — dört bağımsız yıl:
+
+| 2022 | 2023 | 2024 | 2025 | Ortalama |
+|---:|---:|---:|---:|---:|
+| **+%0,0** | +%169 | +%204 | +%19 | **+%98,0/yıl** |
+
+2022 ayı yılında **sermaye korunuyor** (işlem açmıyor). Bedeli: drawdown %37.
+
+> **Doğrulama:** walk-forward testinde görülmemiş yılların ortalaması
+> **+%119**, eğitim/eğitim oranı %169, 3/3 yıl pozitif → ayar seçimi sağlam.
+> Monte Carlo (414 işlem, 3.000 simülasyon): kazanma %35, beklenti +1,09R,
+> ruin %0. Ayrıntı: [docs/TARGET_ANALYSIS.md](docs/TARGET_ANALYSIS.md).
+
+> **Coin listesini genişletmek işe yarıyor — ama yalnızca doğru coinlerle.**
+> Rastgele 16 coin getiriyi düşürüp DD'yi %42'ye çıkarıyor; kalite seçimli
+> 16 coin ortalamayı +%56 → +%98'e taşıyor.
+
+> **Aylık %20–25 hedefi ulaşılamaz.** Ölçülen en iyi aylık ortalama ~+%6.
+> Neden ve neyin gerekli olduğu:
+> [docs/TARGET_ANALYSIS.md](docs/TARGET_ANALYSIS.md).
+
+**İşlem çok seyrek mi?** **“Daha çok işlem”** kutusunu işaretleyin: strateji
+`TrendRiderLoose` olur (coinin kendi trend rejim filtresi kapalı). Ölçümde
+işlem sayısı **+%31** (76 → 100), üç pencerede de pozitif kalıyor, ama
+drawdown %14,6 → %19,5 ve ayı piyasasında kâr ~sıfıra iniyor. Ayrıntılar:
+[docs/STRATEGY_4H.md](docs/STRATEGY_4H.md).
+
+**Panel karmaşık mı?** Üst çubuktaki **Sade / Gelişmiş** düğmesiyle ileri düzey
+alanları gizleyin. Tercih tarayıcıda saklanır.
 
 Botlar → **Yeni Bot** ekranı beş adımlı bir akıştır:
 
@@ -510,7 +567,7 @@ Botlar → **Yeni Bot** ekranı beş adımlı bir akıştır:
 2. **Bot kimliği** — ad, zaman dilimi (chip olarak), başlangıç nakdi, maksimum pozisyon yüzdesi.
 3. **Coinler** — popüler coinler tek tıkla seçilir; başka sembol yazılıp eklenebilir. **Coin listesi** açılır menüsünden kayıtlı bir liste seçilirse listenin coinleri tek tıkla eklenir. Boş bırakılırsa `Data/coin_list.txt` tamamı izlenir.
 4. **Stratejiler** — özel ve hazır stratejiler kart olarak listelenir; özel stratejilerin AL/SAT kuralları kart üzerinde görünür. Birden fazla strateji seçilebilir.
-5. **Risk koruması** — dinamik/sabit/destek stop, kâr al, maksimum mum, EMA50/BB ve **BTC rejim** filtreleri, **günlük zarar limiti**, çökmede otomatik yeniden başlatma.
+5. **Risk koruması** — dinamik/sabit/destek stop, kâr al, maksimum mum, EMA50/BB, **BTC rejim** filtreleri, **günlük zarar limiti**, **çoklu pozisyon / dinamik sermaye dağıtımı** (pozisyon sayısı, işlem başına özkaynak, inanç eşiği), çökmede otomatik yeniden başlatma.
 
 Alt bardaki özet, kaydetmeden önce tüm seçimleri tek satırda gösterir:
 

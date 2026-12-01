@@ -20,6 +20,9 @@ const state = {
   liveTimer: null,
   jobTimer: null,
   jobMonitorTimer: null,
+  // Sade görünüm: gelişmiş alanları/nav öğelerini gizler. Tercih tarayıcıda
+  // saklanır; yeni kullanıcı için varsayılan açık (panel daha az karmaşık).
+  simple: true,
 };
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -1711,6 +1714,38 @@ function uptimeText(seconds) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Sade / gelişmiş görünüm                                             */
+/* ------------------------------------------------------------------ */
+function applySimpleMode() {
+  document.body.classList.toggle("u-simple", !!state.simple);
+  const btn = $("#simple-toggle");
+  if (btn) {
+    btn.classList.toggle("on", !!state.simple);
+    btn.textContent = state.simple ? "Sade" : "Gelişmiş";
+    btn.title = state.simple
+      ? "Sade görünüm açık — gelişmiş alanları görmek için tıkla"
+      : "Gelişmiş görünüm açık — sadeleştirmek için tıkla";
+  }
+}
+
+function initSimpleMode() {
+  try {
+    const saved = localStorage.getItem("tradeai_simple");
+    if (saved !== null) state.simple = saved === "1";
+  } catch (e) { /* gizli mod: varsayılan kalır */ }
+  applySimpleMode();
+  const btn = $("#simple-toggle");
+  if (btn) {
+    btn.addEventListener("click", () => {
+      state.simple = !state.simple;
+      try { localStorage.setItem("tradeai_simple", state.simple ? "1" : "0"); } catch (e) { /* yoksay */ }
+      applySimpleMode();
+      route();
+    });
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Canlı işlem anahtarı                                                */
 /* ------------------------------------------------------------------ */
 function renderLiveToggle() {
@@ -1871,6 +1906,7 @@ function setupMobileNav() {
 
 async function boot() {
   setupMobileNav();
+  initSimpleMode();
   if (!state.catalog) state.catalog = await api("/strategies/indicators");
   try { state.marketCatalog = await api("/market/symbols"); } catch (e) { state.marketCatalog = null; }
   await loadCatalog();
@@ -2583,6 +2619,26 @@ function botRow(bot, seriesMap = {}) {
         <button class="ghost small live-watch-btn" type="button" data-live-watch="${esc(bot.id)}"
           title="Canlı mum grafiği: fiyat, alış ve stop seviyeleri (10 sn'de bir güncellenir)">Canlı izle</button>` : '<span class="muted">pozisyon yok</span>'}
     </div>
+    ${positionsHtml(bot)}
+  </div>`;
+}
+
+/** Çoklu pozisyon: her coin için ayrı satır (yalnızca 2+ pozisyonda). */
+function positionsHtml(bot) {
+  const st = bot.state || {};
+  const positions = Array.isArray(st.positions) ? st.positions : [];
+  if (positions.length < 2) return "";
+  const rows = positions.map((p) => {
+    const pct = p.pnl_gross_pct;
+    return `<div class="row between small" style="gap:8px;padding:3px 0">
+      <span><b>${esc(p.coin)}</b> <span class="muted">@ ${fmt(p.entry_price, 6)} · ${fmt(p.last_price, 6)}</span></span>
+      <span class="${pnlClass(pct)}">${Number(pct) > 0 ? "+" : ""}${fmt(pct, 2)}% · ${signedMoney(p.pnl_gross)}</span>
+    </div>`;
+  }).join("");
+  return `<div class="mt" style="border-top:1px solid var(--line);padding-top:6px">
+    <div class="row between small muted"><span>${positions.length} açık pozisyon</span>
+      <span>toplam ${signedMoney(st.position_pnl_gross)}</span></div>
+    ${rows}
   </div>`;
 }
 
@@ -2590,41 +2646,169 @@ function openRecommendedBots() {
   const wrap = document.createElement("div");
   const liveReady = !!state.liveUnlocked;
   wrap.innerHTML = `
-    <p class="muted">Ölçülmüş 4h kurulumu: <b>TrendRider</b> + BTC rejim filtresi + 8 coin.
-    Her coin <b>ayrı bot</b> olarak oluşturulur; bir bot aynı anda tek pozisyon tuttuğu
-    için 8 coini tek botta çalıştırmak çeşitlendirme sağlamaz.</p>
-    ${field("Başlangıç sermayesi (toplam, USDT)", `<input id="rb-cash" type="number" min="40" step="1" value="1000">`)}
+    <p class="muted">Ölçülmüş kurulum: <b>TrendRider</b> + BTC rejim filtresi.
+    Varsayılan <b>tek portföy botu</b>: bütçe coinlere bölünmez, yalnızca sinyal
+    gelen fırsatlara paylaştırılır ve inanç puanı yüksekse pozisyon büyütülür.
+    4h'de işlem seyrek; daha sık işlem için <b>2h</b> seçin.</p>
+    ${field("Periyot", `<select id="rb-period">
+      <option value="4h" selected>4h — en tutarlı · ~4-7 günde bir işlem</option>
+      <option value="4h-seckin">4h Seçkin — en iyi: 16 coin · ort +%98 · DD %37</option>
+      <option value="4h-yogun">4h Yoğun — ort. +%68 getiri · daha derin düşüş</option>
+      <option value="2h">2h — deneysel · pencereler arası tutarsız</option>
+      <option value="1h">1h — deneysel · pencereler arası tutarsız</option>
+      <option value="15m">15m — negatif · üç pencerede de zarar</option>
+    </select>`)}
+    <div id="rb-period-note" class="tool-note" style="margin-top:-4px"></div>
+    ${field("Başlangıç sermayesi (toplam, USDT)", `<input id="rb-cash" type="number" min="0" step="1" value="1000">`)}
+    ${field("Kurulum", `<select id="rb-kind">
+      <option value="portfolio" selected>Tek portföy botu — dinamik dağıtım (önerilen)</option>
+      <option value="separate">Her coin ayrı bot — sermayenin 1/N'i</option>
+    </select>`)}
+    ${field("Coin evreni", `<select id="rb-universe">
+      <option value="narrow" selected>Ölçülmüş liste (önerilen)</option>
+      <option value="wide">Geniş likit evren (~16 coin, daha yüksek DD)</option>
+    </select>`)}
+    ${field("Aynı anda pozisyon", `<input id="rb-pos" type="number" min="1" max="20" step="1" value="6">`)}
+    ${field("İşlem başına özkaynak", `<input id="rb-alloc" type="number" min="2" max="100" step="1" value="16">`)}
     ${field("İşlem başına risk", `<select id="rb-risk">
-      <option value="2.5">%2,5 — muhafazakâr (ort. DD ~%22)</option>
-      <option value="4" selected>%4 — önerilen (ort. DD ~%31)</option>
-      <option value="6">%6 — agresif (ort. DD ~%40)</option>
+      <option value="1">%1 — güvenli (MC: %95 DD ~%24)</option>
+      <option value="2">%2 — dengeli (MC: %95 DD ~%43)</option>
+      <option value="4" selected>%4 — agresif (MC: %95 DD ~%69)</option>
+      <option value="6">%6 — çok agresif</option>
     </select>`)}
     ${field("Mod", `<select id="rb-mode">
       <option value="paper" selected>Test (paper)</option>
       <option value="live" ${liveReady ? "" : "disabled"}>Canlı${liveReady ? "" : " — anahtar kapalı"}</option>
     </select>`)}
+    <label class="row" style="gap:8px;align-items:center;margin:10px 0">
+      <input id="rb-aggressive" type="checkbox">
+      <span class="small"><b>Daha çok işlem</b> — coinin kendi trend rejim filtresini kaldırır.
+        Ölçüm: işlem <b>+%31</b>, üç pencerede de pozitif, ama drawdown %15 → %20.</span>
+    </label>
+    <label class="row" style="gap:8px;align-items:center;margin:10px 0">
+      <input id="rb-liquidate" type="checkbox">
+      <span class="small">Elimdeki coinleri başlangıçta sat, nakdi sermaye yap</span>
+    </label>
+    <div id="rb-holdings"></div>
     <div class="tool-note" id="rb-summary"></div>
+    <div class="tool-note" id="rb-agg-note" style="display:none"></div>
     <div class="row end mt">
       <button class="ghost" id="rb-cancel" type="button">Vazgeç</button>
-      <button class="primary" id="rb-create" type="button">8 botu oluştur</button>
+      <button class="primary" id="rb-create" type="button">Botu oluştur</button>
     </div>`;
-  modal("Önerilen 4h Botları", wrap);
+  modal("Önerilen Bot", wrap);
+
+  // Periyot notları: **aynı tarih aralığında** üç pencerede ölçülmüş sonuçlar.
+  const PERIOD_INFO = {
+    "4h": { positions: 6, alloc: 16, risk: 4,
+      note: "Üç ayrı yıl (aynı tarih aralığı): +%17 / +%22 / −%5 · en kötü DD %25 · en tutarlı periyot. ~4-7 günde bir işlem." },
+    "4h-yogun": { positions: 5, alloc: 28, risk: 5,
+      note: "Yüksek getiri: üç pencerede +%86 / +%90 / +%28 · ort +%68 (mevcut +%40). Bedeli: DD ~%20 ve uzun ayı yılında daha çok kayıp. Kâr koruma Donchian 20 ile trendler daha uzun tutulur." },
+    "4h-seckin": { positions: 12, alloc: 12, risk: 5,
+      note: "En iyi ölçülen yapı: 16 kaliteli coin, 12 eşzamanlı pozisyon, Donchian 30. Ölçüm: 2022 %0 · 2023 +%169 · 2024 +%204 · 2025 +%19 (ort +%98). Bedeli: DD %37. Coin seçimi geçmiş veriye dayanır — bir kısmıyla deneyin." },
+    "2h": { positions: 6, alloc: 16, risk: 2,
+      note: "UYARI: üç pencerede +%20 / +%6 / −%22 — tutarsız. Tek başına ana strateji yapmayın; 4h ile birlikte küçük pay ayırın." },
+    "1h": { positions: 5, alloc: 20, risk: 1,
+      note: "UYARI: üç pencerede −%6 / +%26 / −%11 — tutarsız; komisyon kenarı yiyor. Yalnızca test modu." },
+    "15m": { positions: 4, alloc: 25, risk: 1,
+      note: "UYARI: üç pencerede de negatif (−%43 / −%41 / −%21). Gidiş-dönüş maliyeti tüm kenarı yiyor. Sadece test modu." },
+  };
+
+  const applyPeriodDefaults = () => {
+    const info = PERIOD_INFO[$("#rb-period").value] || PERIOD_INFO["4h"];
+    $("#rb-pos").value = String(info.positions);
+    $("#rb-alloc").value = String(info.alloc);
+    $("#rb-risk").value = String(info.risk);
+    const note = $("#rb-period-note");
+    const negative = /UYARI/.test(info.note);
+    if (!note) return;
+    note.innerHTML = `<span style="color:${negative ? "var(--amber, #fbbf24)" : "inherit"}">${esc(info.note)}</span>`;
+  };
 
   const summary = () => {
     const cash = Number($("#rb-cash").value || 0);
     const risk = Number($("#rb-risk").value || 0);
     const mode = $("#rb-mode").value;
-    const per = cash / 8;
-    $("#rb-summary").innerHTML =
-      `Her bot: <b>${fmt(per, 2)} USDT</b> · işlem başına planlı zarar ≈ <b>${fmt(per * risk / 100, 2)} USDT</b>`
-      + ` · günlük limit: <b>${mode === "live" ? "%3" : "kapalı"}</b>`;
+    const kind = $("#rb-kind").value;
+    const universe = $("#rb-universe").value;
+    const aggressive = $("#rb-aggressive") && $("#rb-aggressive").checked;
+    const positions = Math.max(1, Number($("#rb-pos").value || 1));
+    const alloc = Math.max(2, Math.min(100, Number($("#rb-alloc").value || 16)));
+    const dailyText = `<b>${mode === "live" ? "%3" : "kapalı"}</b>`;
+    const stratText = aggressive
+      ? ` · strateji <b>TrendRiderLoose</b>` : "";
+    $("#rb-summary").innerHTML = kind === "portfolio"
+      ? `Tek bot · <b>${fmt(cash, 2)} USDT</b> ortak bütçe · ${positions} pozisyon × %${fmt(alloc, 0)}`
+        + ` · toplam açık risk ≈ <b>${fmt(cash * positions * alloc / 10000, 2)} USDT</b>`
+        + ` · günlük limit ${dailyText}${stratText}`
+      : `${cash > 0 ? fmt(cash / 8, 2) : "—"} USDT × 8 bot · işlem başına planlı zarar ≈ `
+        + `<b>${fmt((cash / 8) * risk / 100, 2)} USDT</b> · günlük limit ${dailyText}${stratText}`;
+    $("#rb-summary").innerHTML += universe === "wide"
+      ? `<br>Geniş evren: 16 likit coin. Ölçümde getiri benzer, drawdown da hafif düşük — ama pozisyon sayısını 6'nın üzerine çıkarmayın.`
+      : "";
+    const portfolioFields = kind === "portfolio";
+    ["rb-pos", "rb-alloc"].forEach((id) => {
+      const el = $("#" + id);
+      if (el && el.closest(".field")) el.closest(".field").classList.toggle("hidden", !portfolioFields);
+    });
   };
-  ["rb-cash", "rb-risk", "rb-mode"].forEach((id) => {
-    const el = $("#" + id);
-    el.addEventListener("input", summary);
-    el.addEventListener("change", summary);
+  ["rb-cash", "rb-risk", "rb-mode", "rb-kind", "rb-universe", "rb-pos", "rb-alloc"]
+    .forEach((id) => {
+      const el = $("#" + id);
+      el.addEventListener("input", summary);
+      el.addEventListener("change", () => { summary(); loadRbHoldings(); });
+    });
+  $("#rb-period").addEventListener("change", () => {
+    applyPeriodDefaults();
+    summary();
+    loadRbHoldings();
   });
+  applyPeriodDefaults();
   summary();
+
+  async function loadRbHoldings() {
+    const box = $("#rb-holdings");
+    if (!box) return;
+    if (!$("#rb-liquidate").checked || $("#rb-mode").value !== "live") {
+      box.innerHTML = "";
+      return;
+    }
+    box.innerHTML = `<div class="holdings-box muted">Borsadaki coinler okunuyor…</div>`;
+    try {
+      const res = await api("/bots/holdings");
+      if (!res.available) {
+        box.innerHTML = `<div class="holdings-box muted">${esc(res.reason || "Bakiye okunamadı")}</div>`;
+        return;
+      }
+      if (!res.holdings.length) {
+        box.innerHTML = `<div class="holdings-box muted">Satılacak coin yok`
+          + ` (nakit: ${fmt(res.cash_usdt, 2)} USDT).</div>`;
+        return;
+      }
+      box.innerHTML = `<div class="holdings-box">`
+        + res.holdings.map((h) => `<div class="hrow"><span><b>${esc(h.coin)}</b>`
+            + ` <span class="muted">${fmt(h.quantity, 8)}</span></span>`
+            + `<span>${fmt(h.value_usdt, 2)} USDT</span></div>`).join("")
+        + `<div class="htotal"><span>Satıştan gelecek ≈</span><b>${fmt(res.total_usdt, 2)} USDT</b></div>`
+        + `</div>`;
+    } catch (e) {
+      box.innerHTML = `<div class="holdings-box muted">${esc(e.message)}</div>`;
+    }
+  }
+  $("#rb-liquidate").addEventListener("change", loadRbHoldings);
+  $("#rb-aggressive").addEventListener("change", () => {
+    const on = $("#rb-aggressive").checked;
+    const note = $("#rb-agg-note");
+    if (!note) return;
+    note.style.display = on ? "block" : "none";
+    if (on) {
+      note.innerHTML = `Strateji: <b>TrendRiderLoose</b> · ölçüm (3 pencere, aynı tarih aralığı): `
+        + `işlem 76 → <b>100</b> (%31 ↑) · getiri +%27 / +%85 / +%0,5 · `
+        + `drawdown %14,6 → <b>%19,5</b>. BTC rejim filtresi açık kalır.`;
+    }
+    summary();
+  });
+  loadRbHoldings();
 
   $("#rb-cancel").addEventListener("click", closeModal);
   $("#rb-create").addEventListener("click", async () => {
@@ -2633,8 +2817,28 @@ function openRecommendedBots() {
         cash: Number($("#rb-cash").value),
         risk: Number($("#rb-risk").value),
         mode: $("#rb-mode").value,
+        portfolio: $("#rb-kind").value === "portfolio",
+        max_positions: Number($("#rb-pos").value || 6),
+        allocation_pct: Number($("#rb-alloc").value || 16),
+        wide: $("#rb-universe").value === "wide",
+        liquidate_on_start: !!$("#rb-liquidate").checked,
+        period: $("#rb-period").value,
+        aggressive: !!$("#rb-aggressive").checked,
       };
-      if (!(body.cash > 0)) throw new Error("Sermaye pozitif olmalı");
+      const warns = {
+        "1h": "1h aynı tarih aralığında üç pencerede −%6 / +%26 / −%11 verdi (tutarsız). Yalnızca test modu önerilir. Devam?",
+        "2h": "2h aynı tarih aralığında üç pencerede +%20 / +%6 / −%22 verdi (tutarsız). Tek başına ana strateji yapmayın. Devam?",
+        "15m": "15m aynı tarih aralığında üç pencerede de negatif (−%43 / −%41 / −%21). Sadece test modu önerilir. Devam?",
+        "4h-yogun": "4h Yoğun: işlem riski %5, 5 pozisyon × %28, DD ~%20. Ölçümde ort. +%68 (mevcut +%40) ama uzun ayı yılında daha çok kaybeder (−%12 vs −%6). Drawdown'a tahammülünüz var mı?",
+        "4h-seckin": "4h Seçkin: 16 coin, 12 eşzamanlı pozisyon, Donchian 30, DD ~%37. Ölçümde ortalama +%98 (önceki +%78,5). 2022 ayı yılında başabaş (%0), diğer yıllar güçlü pozitif. Coin seçimi geçmiş veriye dayandığı için seçim yanlılığı içerir. Devam?",
+      }[$("#rb-period").value];
+      if (warns) {
+        const ok = await confirmDialog("Deneysel periyot", warns, "Yine de oluştur");
+        if (!ok) return;
+      }
+      if (!(body.cash > 0) && !body.liquidate_on_start) {
+        throw new Error("Sermaye pozitif olmalı (veya 'elimdeki coinleri sat' seçin)");
+      }
       const res = await api("/bots/recommended", { method: "POST", body });
       closeModal();
       const extra = res.skipped && res.skipped.length
@@ -2661,7 +2865,8 @@ async function renderBots(root) {
     bots: bots.map((b) => [b.id, b.status, b.mode, b.auto_restart, b.state && b.state.cash,
       b.state && b.state.trade_count, b.state && b.state.last_update,
       b.state && b.state.total_realized_pnl, !!(b.state && b.state.position),
-      b.state && b.state.position_pnl, b.state && b.state.position && b.state.position.last_price]),
+      b.state && b.state.position_count, b.state && b.state.position_pnl,
+      b.state && b.state.position && b.state.position.last_price]),
     live: state.liveUnlocked,
   });
   if (root.dataset.sig === signature && root.dataset.view === "bots") {
@@ -2695,7 +2900,7 @@ async function renderBots(root) {
   if (!bots.length) {
     list.innerHTML = `<div class="card empty-state">
       <strong>Henüz bot yok</strong>
-      <p class="muted">“Önerilen Botlar” ile ölçülmüş 4h kurulumunu (8 bot) tek tıkla oluştur,
+      <p class="muted">“Önerilen Botlar” ile ölçülmüş kurulumu (4h / 2h / 1h / 15m) tek tıkla oluştur,
         “Hızlı Bot” ile 5 saniyede başla ya da “Yeni Bot” ile adım adım kur.</p>
     </div>`;
     return;
@@ -2776,6 +2981,14 @@ function riskSummary(risk) {
     parts.push(`kısmi kâr %${fmt(r.partial_tp_pct, 1)}'de %${fmt((r.partial_tp_fraction || 0.5) * 100, 0)}`);
   }
   if (r.risk_per_trade_pct) parts.push(`işlem riski %${fmt(r.risk_per_trade_pct, 1)}`);
+  if (Number(r.max_positions) > 1) {
+    parts.push(`${r.max_positions} pozisyon × %${fmt(r.allocation_pct || 100, 0)} özkaynak`);
+  }
+  if (Number(r.min_conviction) > 0) parts.push(`inanç ≥ ${fmt(r.min_conviction, 2)}`);
+  if (Number(r.target_atr_pct) > 0) parts.push(`oynaklık hedefi %${fmt(r.target_atr_pct, 1)} ATR`);
+  if (Number(r.max_correlation) > 0 && Number(r.max_positions) > 1) {
+    parts.push(`korelasyon ≤ ${fmt(r.max_correlation, 2)}`);
+  }
   if (r.daily_loss_limit_pct) parts.push(`günlük zarar limiti %${fmt(r.daily_loss_limit_pct, 1)}`);
   if (r.support_stop) parts.push("destek stop");
   if (r.static_stop) parts.push(`sabit stop %${fmt(r.static_stop_pct || 2.5, 1)}`);
@@ -2889,7 +3102,8 @@ function botCard(bot, seriesMap = {}) {
       ${pos.partial_target_price ? `<span>kısmi kâr <b>${fmt(pos.partial_target_price, 8)}</b></span>` : ""}
       ${pos.breakeven_armed ? `<span class="tag amber" title="Kısmi kâr sonrası stop girişe çekildi">breakeven</span>` : ""}
       <span>mum <b>${esc(pos.candles || 0)}</b></span>
-    </div>` : '<div class="mt muted small">Açık pozisyon yok.</div>'}
+    </div>
+    ${positionsHtml(bot)}` : '<div class="mt muted small">Açık pozisyon yok.</div>'}
     ${bot.state && bot.state.last_error ? `<div class="error mt">${esc(String(bot.state.last_error).split("\n").slice(-3).join("\n"))}</div>` : ""}
     <div class="muted small mt" title="Canlı motor, backtest ile aynı risk kurallarını uygular">
       Risk: ${esc(riskSummary(cfg.risk) || "yok (yalnızca sinyalle kapanır)")}
@@ -2903,7 +3117,8 @@ function botCard(bot, seriesMap = {}) {
       <button data-action="start" data-id="${esc(bot.id)}" ${bot.status === "running" ? "disabled" : ""}>Başlat</button>
       <button data-action="stop" data-id="${esc(bot.id)}" ${bot.status !== "running" && bot.status !== "stopping" ? "disabled" : ""}>Durdur</button>
       ${pos ? `<button class="sell-btn" data-action="sell" data-id="${esc(bot.id)}" type="button"
-        title="Açık pozisyonu hemen piyasa fiyatından sat">Sat</button>` : ""}
+        title="${(st.position_count || 1) > 1 ? `${st.position_count} pozisyonun tamamını sat` : "Açık pozisyonu hemen piyasa fiyatından sat"}">${
+          (st.position_count || 1) > 1 ? "Tümünü Sat" : "Sat"}</button>` : ""}
       <button data-action="restart" data-id="${esc(bot.id)}">Yeniden Başlat</button>
       <button data-action="edit" data-id="${esc(bot.id)}" ${bot.status === "running" ? "disabled" : ""}>Düzenle</button>
       <button data-action="duplicate" data-id="${esc(bot.id)}">Kopyala</button>
@@ -3111,6 +3326,31 @@ const RISK_NUM_FIELDS = [
     rec: { "1m": 5, "5m": 5, "15m": 5, "1h": 5, "4h": 5, "1d": 5 },
   },
   {
+    key: "max_positions", label: "Aynı anda pozisyon", unit: "adet", step: "1",
+    help: "1 = tek pozisyon (eski davranış). 2 ve üzeri: ortak bütçe birden çok fırsata dağıtılır. Sermaye coinlere önceden bölünmez; yalnızca sinyal gelen coine pay ayrılır.",
+    rec: { "1m": 1, "5m": 1, "15m": 1, "1h": 1, "4h": 6, "1d": 3 },
+  },
+  {
+    key: "allocation_pct", label: "İşlem başına özkaynak", unit: "%", step: "1",
+    help: "Her yeni pozisyona özkaynağın ne kadarı ayrılacağı. 6 pozisyon × %16 ≈ %96 açık risk. 100 = tek pozisyonda tüm nakit (eski davranış).",
+    rec: { "1m": 100, "5m": 100, "15m": 100, "1h": 100, "4h": 16, "1d": 33 },
+  },
+  {
+    key: "min_conviction", label: "En düşük inanç puanı", unit: "0–1", step: "0.05",
+    help: "Giriş kalitesi eşiği: trend gücü (ADX), hacim, BTC'ye göre göreli güç ve trend diziliminden 0–1 arası puan üretilir. Altında kalan sinyaller atlanır. 0 = filtre yok, 0,45 = zayıf sinyalleri ele.",
+    rec: { "1m": 0, "5m": 0, "15m": 0, "1h": 0, "4h": 0.45, "1d": 0.35 },
+  },
+  {
+    key: "target_atr_pct", label: "Hedef oynaklık (ATR %)", unit: "%", step: "0.5",
+    help: "Oynaklık hedefleme: coin sakinse pozisyon büyür, çok oynaksa küçülür (çarpan 0,4–1,5). Her pozisyonun portföye katkısı eşitlenir. 0 = kapalı. 4h kripto için 2,5 iyi başlangıç.",
+    rec: { "1m": 0, "5m": 0, "15m": 0, "1h": 0, "4h": 2.5, "1d": 3.5 },
+  },
+  {
+    key: "max_correlation", label: "Korelasyon eşiği", unit: "0–1", step: "0.05",
+    help: "Açık pozisyonlardan biriyle korelasyonu bu eşiği geçen coin açılmaz (çeşitlendirme koruması; altcoinler BTC'ye yüksek korele). 0 = kapalı, 0,85 önerilen.",
+    rec: { "1m": 0, "5m": 0, "15m": 0, "1h": 0, "4h": 0.85, "1d": 0.85 },
+  },
+  {
     key: "daily_loss_limit_pct", label: "Günlük zarar limiti", unit: "%", step: "0.5",
     help: "Gün başındaki özkaynağa göre bu yüzde kayıp aşılırsa gün bitene kadar YENİ pozisyon açılmaz; açık pozisyonun stopları çalışmaya devam eder. 0 = kapalı. Canlıda 2–3 önerilir.",
     rec: { "1m": 0, "5m": 0, "15m": 0, "1h": 0, "4h": 3, "1d": 3 },
@@ -3122,6 +3362,14 @@ function recommendRisk(period) {
   RISK_NUM_FIELDS.forEach((f) => { out[f.key] = f.rec[period] ?? 0; });
   return out;
 }
+
+// Sade görünümde gizlenen ileri düzey alanlar. Temel alanlar (stop, takipli
+// stop, breakeven, işlem riski, pozisyon/özkaynak, inanç eşiği) görünür kalır.
+const ADVANCED_RISK_KEYS = new Set([
+  "partial_tp_pct", "partial_tp_fraction", "cooldown_min_loss_pct",
+  "target_atr_pct", "max_correlation", "take_profit_atr", "take_profit_pct",
+  "static_stop_pct", "max_stop_pct",
+]);
 
 
 function botStrategyCatalog() {
@@ -3196,6 +3444,7 @@ async function openBotForm(existing = null, options = {}) {
     risk: Object.assign({ dynamic_stop: false, static_stop: false, support_stop: true, take_profit: true }, (cfg && cfg.risk) || {}),
     filters: Object.assign({ buy_ma_control: false, buy_bb_control: false, btc_regime: false }, (cfg && cfg.filters) || {}),
     autoRestart: existing ? !!existing.auto_restart : true,
+    liquidate: cfg ? !!cfg.liquidate_on_start : false,
   };
   const pick = (key) => catalog.find((c) => c.key === key);
   const rv = (key) => {
@@ -3205,7 +3454,7 @@ async function openBotForm(existing = null, options = {}) {
   const riskNum = (fieldDef) => {
     const rec = fieldDef.rec[draft.period];
     const recText = rec === undefined ? "-" : String(rec);
-    return `<div class="risk-num-field">
+    return `<div class="risk-num-field${ADVANCED_RISK_KEYS.has(fieldDef.key) ? " adv" : ""}">
       <label class="risk-num-label" for="rk-${fieldDef.key}">
         ${esc(fieldDef.label)} <span class="risk-num-unit">${esc(fieldDef.unit)}</span>
       </label>
@@ -3254,9 +3503,11 @@ async function openBotForm(existing = null, options = {}) {
         </div>
         <p class="muted small" id="b-asset-hint" style="margin:6px 0 0"></p>
         <div class="row mt">
-          <label class="pf"><span>Başlangıç nakdi</span><input id="b-cash" type="number" min="1" step="1" value="${draft.cash}"></label>
+          <label class="pf"><span>Başlangıç nakdi</span><input id="b-cash" type="number" min="0" step="1" value="${draft.cash}"></label>
           <label class="pf"><span>Maksimum pozisyon (%)</span><input id="b-pos" type="number" min="1" max="100" value="${draft.maxPos}"></label>
         </div>
+        <div class="toggle-list mt" id="liq-list"></div>
+        <div id="liq-info"></div>
       </div>
     </div>
 
@@ -3342,6 +3593,7 @@ async function openBotForm(existing = null, options = {}) {
       assetLabel,
       draft.period,
       money(draft.cash),
+      draft.liquidate ? "başlangıçta coinleri sat" : "",
       `%${draft.maxPos} pozisyon`,
       coins,
       draft.strategies.length
@@ -3349,8 +3601,8 @@ async function openBotForm(existing = null, options = {}) {
         : "strateji yok",
     ];
     $("#bot-summary").innerHTML = `<span class="summary-label">${draft.mode === "live" ? "CANLI" : "TEST"}</span>
-      <span class="summary-text">${esc(parts.slice(1).join(" · "))}</span>`;
-    const ready = draft.strategies.length > 0 && draft.cash > 0;
+      <span class="summary-text">${esc(parts.slice(1).filter(Boolean).join(" · "))}</span>`;
+    const ready = draft.strategies.length > 0 && (draft.cash > 0 || draft.liquidate);
     $("#bot-hint").textContent = ready ? "Hazır." : "En az bir strateji seçin.";
     $("#b-save").disabled = !ready;
   };
@@ -3364,6 +3616,7 @@ async function openBotForm(existing = null, options = {}) {
     if (b.dataset.mode === "live" && !state.liveUnlocked) { toast("Önce üst çubuktan canlı işlemi aç", true); return; }
     draft.mode = b.dataset.mode;
     renderMode();
+    loadHoldings();
   }));
   renderMode();
 
@@ -3419,6 +3672,7 @@ async function openBotForm(existing = null, options = {}) {
         draft.coins = on ? draft.coins.filter((c) => c !== coin) : [...draft.coins, coin];
         renderCoins();
         summary();
+        loadHoldings();
       });
       box.appendChild(b);
     });
@@ -3610,7 +3864,8 @@ async function openBotForm(existing = null, options = {}) {
       const on = !!draft.filters[key];
       const row = document.createElement("button");
       row.type = "button";
-      row.className = "toggle-row" + (on ? " on" : "");
+      row.className = "toggle-row" + (on ? " on" : "")
+        + (["buy_ma_control", "buy_bb_control"].includes(key) ? " adv" : "");
       row.innerHTML = `<span class="switch"></span><span class="toggle-text"><strong>${esc(label)}</strong><small>${esc(desc)}</small></span>`;
       row.addEventListener("click", () => { draft.filters[key] = !draft.filters[key]; renderFilters(); });
       box.appendChild(row);
@@ -3623,6 +3878,63 @@ async function openBotForm(existing = null, options = {}) {
     box.appendChild(auto);
   };
   renderFilters();
+
+  /* --- Başlangıçta eldeki coinleri sat --- */
+  const renderLiquidation = () => {
+    const box = $("#liq-list");
+    if (!box) return;
+    box.innerHTML = "";
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "toggle-row" + (draft.liquidate ? " on" : "");
+    row.innerHTML = `<span class="switch"></span><span class="toggle-text">`
+      + `<strong>Başlangıçta elimdeki coinleri sat</strong>`
+      + `<small>Bot başlarken borsadaki bu botun coinlerini piyasa fiyatından satar ve `
+      + `elde edilen nakdi sermaye olarak kullanır. Yalnızca canlı modda ve bir kez çalışır.</small>`
+      + `</span>`;
+    row.addEventListener("click", () => {
+      draft.liquidate = !draft.liquidate;
+      renderLiquidation();
+      loadHoldings();
+    });
+    box.appendChild(row);
+  };
+
+  // `function` bildirimi: renderCoins içinden (yukarıda tanımlı) güvenle
+  // çağrılabilsin diye hoisting'e ihtiyaç var.
+  async function loadHoldings() {
+    const info = $("#liq-info");
+    if (!info) return;
+    if (!draft.liquidate) { info.innerHTML = ""; return; }
+    if (draft.mode !== "live") {
+      info.innerHTML = `<div class="holdings-box muted">Bu seçenek yalnızca <b>canlı</b> modda çalışır.</div>`;
+      return;
+    }
+    info.innerHTML = `<div class="holdings-box muted">Borsadaki coinler okunuyor…</div>`;
+    try {
+      const coins = draft.coins.join(",");
+      const res = await api(`/bots/holdings${coins ? `?coins=${encodeURIComponent(coins)}` : ""}`);
+      if (!res.available) {
+        info.innerHTML = `<div class="holdings-box muted">${esc(res.reason || "Bakiye okunamadı")}</div>`;
+        return;
+      }
+      if (!res.holdings.length) {
+        info.innerHTML = `<div class="holdings-box muted">Bu botun coinlerinde satılacak varlık yok`
+          + ` (nakit: ${fmt(res.cash_usdt, 2)} USDT).</div>`;
+        return;
+      }
+      const rows = res.holdings.map((h) => `<div class="hrow"><span><b>${esc(h.coin)}</b>`
+        + ` <span class="muted">${fmt(h.quantity, 8)}</span></span>`
+        + `<span>${fmt(h.value_usdt, 2)} USDT</span></div>`).join("");
+      info.innerHTML = `<div class="holdings-box">${rows}`
+        + `<div class="htotal"><span>Satıştan gelecek ≈</span><b>${fmt(res.total_usdt, 2)} USDT</b></div>`
+        + `<div class="htotal"><span>Mevcut nakit</span><b>${fmt(res.cash_usdt, 2)} USDT</b></div></div>`;
+    } catch (e) {
+      info.innerHTML = `<div class="holdings-box muted">${esc(e.message)}</div>`;
+    }
+  }
+  renderLiquidation();
+  loadHoldings();
 
   /* Kaydet */
   $("#b-cancel").addEventListener("click", closeModal);
@@ -3645,7 +3957,8 @@ async function openBotForm(existing = null, options = {}) {
       ["stop_atr", "max_stop_pct", "static_stop_pct", "trail_atr", "trail_after_pct", "take_profit_atr",
        "take_profit_pct", "breakeven_pct", "partial_tp_pct", "partial_tp_fraction",
        "risk_per_trade_pct", "profit_exit_donchian", "cooldown", "cooldown_min_loss_pct",
-       "daily_loss_limit_pct"]
+       "daily_loss_limit_pct", "max_positions", "allocation_pct", "min_conviction",
+       "target_atr_pct", "max_correlation"]
         .forEach((key) => { draft.risk[key] = numVal(key); });
       const body = {
         name: $("#b-name").value.trim() || "İsimsiz bot",
@@ -3660,6 +3973,8 @@ async function openBotForm(existing = null, options = {}) {
         risk: Object.assign({}, draft.risk),
         filters: draft.filters,
         auto_restart: draft.autoRestart,
+        liquidate_on_start: !!draft.liquidate,
+        liquidate_coins: draft.liquidate ? draft.coins.slice() : [],
       };
       if (existing) await api(`/bots/${existing.id}`, { method: "PATCH", body });
       else await api("/bots", { method: "POST", body });

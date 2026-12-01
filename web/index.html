@@ -67,19 +67,19 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h2v18H3V3Zm4 13h3v5H7v-5Zm5-7h3v12h-3V9Zm5 4h3v8h-3v-8Zm5-9h-3v17h3V4Z"/></svg>
           <span>Stratejiler</span>
         </a>
-        <a href="#ai" data-view="ai">
+        <a href="#ai" data-view="ai" class="nav-adv">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a3 3 0 0 1 3 3v1h1a4 4 0 0 1 4 4v1h1a2 2 0 1 1 0 4h-1v1a4 4 0 0 1-4 4h-1v1a3 3 0 1 1-6 0v-1H8a4 4 0 0 1-4-4v-1H3a2 2 0 1 1 0-4h1V10a4 4 0 0 1 4-4h1V5a3 3 0 0 1 3-3Zm0 6a1 1 0 1 0 0 2 1 1 0 0 0 0-2Zm-4 3a1.2 1.2 0 1 0 0 2.4A1.2 1.2 0 0 0 8 11Zm8 0a1.2 1.2 0 1 0 0 2.4A1.2 1.2 0 0 0 16 11Zm-6 4h4v2h-4v-2Z"/></svg>
           <span>AI Eğitimi</span>
         </a>
-        <a href="#scan" data-view="scan">
+        <a href="#scan" data-view="scan" class="nav-adv">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2a8 8 0 1 0 4.9 14.3l5 5 1.4-1.4-5-5A8 8 0 0 0 10 2Zm0 2a6 6 0 1 1 0 12 6 6 0 0 1 0-12Z"/></svg>
           <span>Tarama</span>
         </a>
-        <a href="#lists" data-view="lists">
+        <a href="#lists" data-view="lists" class="nav-adv">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v2H4V5Zm0 6h16v2H4v-2Zm0 6h10v2H4v-2Z"/></svg>
           <span>Coin Listeleri</span>
         </a>
-        <a href="#analysis" data-view="analysis">
+        <a href="#analysis" data-view="analysis" class="nav-adv">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16v2H4v-2Zm1-3 4-6 3 3 5-7 2 1.5-6.4 9L9.6 14 6.6 18.5 5 17Z"/></svg>
           <span>Analiz</span>
         </a>
@@ -91,7 +91,7 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm9.4 4a7.6 7.6 0 0 1-.1 1.2l2 1.6-2 3.4-2.4-1a8 8 0 0 1-2 1.2l-.3 2.6h-4l-.3-2.6a8 8 0 0 1-2-1.2l-2.4 1-2-3.4 2-1.6a7.6 7.6 0 0 1 0-2.4l-2-1.6 2-3.4 2.4 1a8 8 0 0 1 2-1.2L10.6 2h4l.3 2.6a8 8 0 0 1 2 1.2l2.4-1 2 3.4-2 1.6c.1.4.1.8.1 1.2Z"/></svg>
           <span>Ayarlar</span>
         </a>
-        <a href="#system" data-view="system">
+        <a href="#system" data-view="system" class="nav-adv">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm0 2v9h16V6H4Zm4 14h8v2H8v-2Z"/></svg>
           <span>Sistem</span>
         </a>
@@ -146,6 +146,8 @@
           </div>
 
           <div class="topbar-right">
+            <button class="simple-toggle" id="simple-toggle" type="button"
+              title="Sade görünüm: gelişmiş alanları gizler">Sade</button>
             <button class="icon-btn" id="topbar-refresh" type="button" title="Yenile" aria-label="Yenile">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5V2L7 6l5 4V7a5 5 0 1 1-5 5H5a7 7 0 1 0 7-7Z"/></svg>
             </button>

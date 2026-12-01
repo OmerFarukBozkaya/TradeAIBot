@@ -510,6 +510,33 @@ class Stratejiler:
         erken breakeven trendi ortasında keser; bu strateji geniş takiple
         çalışacak şekilde ölçüldü.
         """
+        return Stratejiler._trend_rider(high, low, close, require_regime=True)
+
+    @staticmethod
+    def TrendRiderLoose(high, low, close):
+        """`TrendRider` — coinin kendi EMA50>EMA200 rejim filtresi **kapalı**.
+
+        Amaç: daha fazla fırsat yakalamak. Filtre kaldırılınca coin kendi
+        düşüş trendinde de kırılım üretir; bu yüzden **BTC > EMA200** piyasa
+        filtresi açık kalmalı (bot ayarında `filters.btc_regime`).
+
+        Ölçüm (8 coin, 3 ayrı yıl, aynı tarih aralığı, 6 pozisyon × %16):
+
+        | | İşlem | Boğa | Yatay | Ayı | En kötü DD |
+        |---|---:|---:|---:|---:|---:|
+        | TrendRider | 76 | +%27,3 | +%69,1 | +%22,7 | %14,6 |
+        | **TrendRiderLoose** | **100** | +%24,6 | +%84,8 | **+%0,5** | %19,5 |
+
+        Yorum: işlem sayısı **%31 artıyor**, üç pencerede de pozitif kalıyor,
+        ama ayı piyasasında kâr neredeyse sıfıra iniyor ve drawdown %14,6 →
+        %19,5 çıkıyor. "Daha çok fırsat" isteyenler için doğru denge; yine de
+        ana strateji olarak `TrendRider` önerilir.
+        """
+        return Stratejiler._trend_rider(high, low, close, require_regime=False)
+
+    @staticmethod
+    def _trend_rider(high, low, close, require_regime: bool = True):
+        """`TrendRider` çekirdeği; rejim filtresi isteğe bağlı."""
         n = len(close)
         signals: list = [None] * n
         if n < 210:
@@ -550,9 +577,10 @@ class Stratejiler:
                 for k in range(start, i)
             )
             breakout = px > hi_box and recent_below
-            if breakout and up and a > 18:
+            regime_ok = up if require_regime else True
+            if breakout and regime_ok and a > 18:
                 signals[i] = "BUY"
-            elif px < lo_box or not up:
+            elif px < lo_box or (require_regime and not up):
                 signals[i] = "SELL"
             else:
                 signals[i] = False

@@ -1,0 +1,24 @@
+{
+  "kind": "coinlist",
+  "schema": 1,
+  "id": "lst_84e5b543f0",
+  "name": "Trend 4h Seçkin",
+  "coins": [
+    "INJUSDT",
+    "PEPEUSDT",
+    "RNDRUSDT",
+    "SOLUSDT",
+    "ADAUSDT",
+    "XRPUSDT",
+    "ALGOUSDT",
+    "BTCUSDT",
+    "AVAXUSDT",
+    "SUIUSDT",
+    "VETUSDT",
+    "SEIUSDT",
+    "WLDUSDT",
+    "ENAUSDT",
+    "DOGEUSDT",
+    "SANDUSDT"
+  ]
+}

@@ -42,6 +42,35 @@ _INTERVAL_MS = {
 }
 
 
+def _to_ms(value) -> Optional[int]:
+    """Tarih/sayıyı milisaniyeye çevirir (walk-forward pencereleri için).
+
+    Kabul edilen biçimler: epoch ms (int/float), ``YYYY-MM-DD`` ve ISO 8601.
+    Anlaşılamazsa ``None`` döner ve filtre uygulanmaz.
+    """
+    if value is None or value == "":
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        pass
+    import datetime as dt
+
+    text = str(value).strip().replace("Z", "+00:00")
+    for parser in (
+        lambda s: dt.datetime.fromisoformat(s),
+        lambda s: dt.datetime.strptime(s, "%Y-%m-%d"),
+    ):
+        try:
+            parsed = parser(text)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return int(parsed.timestamp() * 1000)
+    return None
+
+
 def _history(
     client,
     coin: str,
@@ -74,7 +103,9 @@ def _history(
         return load_history(coin, period, limit, source="binance", start=start, end=end)
     client = client or _client()
     meta = {"requested": limit, "raw_rows": 0, "duplicates_removed": 0, "pages": 0}
-    if limit <= 1000:
+    # `start`/`end` verilmişse pencere kaydırılır; tek istekli hızlı yol
+    # kullanılamaz (aksi halde her zaman "en son" mumlar gelir).
+    if limit <= 1000 and not (start or end):
         data = client.get_coin_data(coin, period, limit)
         meta["raw_rows"] = len(data.get("close") or [])
         meta["pages"] = 1
@@ -90,7 +121,7 @@ def _history(
         return data, meta
 
     base = getattr(client, "base_url", "https://api.binance.com")
-    end_time = None
+    end_time = _to_ms(end)
     rows: List[list] = []
     while len(rows) < limit:
         want = min(1000, limit - len(rows))
@@ -105,6 +136,10 @@ def _history(
         rows = batch + rows
         meta["pages"] += 1
         end_time = int(batch[0][0]) - 1
+    # `start` verildiyse ondan önceki mumlar atılır (walk-forward penceresi).
+    start_ms = _to_ms(start)
+    if start_ms:
+        rows = [row for row in rows if int(row[0]) >= start_ms]
     meta["raw_rows"] = len(rows)
     seen = set()
     uniq = []
@@ -695,6 +730,7 @@ def run_backtest(params: Dict[str, Any]) -> Dict[str, Any]:
         market_ok = True
         if btc_regime:
             market_ok = btc_regime.get(int(candle_time), True)
+
 
         if position is None and result["buy"] and idx > cooldown_until and market_ok:
             exec_price = price * (1 + slippage)

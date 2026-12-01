@@ -69,6 +69,13 @@ class TradingEngine:
         from app import risk as risk_rules
 
         self.risk, self.risk_warnings = risk_rules.normalize_risk(self.risk, self.period)
+        # Dinamik sermaye dağıtımı: kaç pozisyon, işlem başına özkaynak oranı,
+        # inanç tabanlı boyutlandırma. Varsayılanlar eski tek-pozisyon
+        # davranışını birebir korur (`app.portfolio`).
+        from app import portfolio as portfolio_rules
+
+        self.portfolio = portfolio_rules.portfolio_config(self.risk)
+        self.multi_position = portfolio_rules.is_portfolio(self.portfolio)
         self.filters = config.get("filters") or {}
         self.poll_seconds = int(config.get("poll_seconds", 10))
         self.fee = float(config.get("fee", settings.PAPER_FEE))
@@ -82,8 +89,19 @@ class TradingEngine:
         self.asset_class = str(config.get("asset_class") or "")
         self.max_position_pct = float(config.get("max_position_pct", 100)) / 100.0
         self.adopt_external_buy = bool(settings.ADOPT_EXTERNAL_BUY)
+        # Başlangıçta eldeki coinleri satıp nakdi sermaye yapma.
+        self.liquidate_on_start = bool(
+            config.get("liquidate_on_start", False)
+        )
+        raw_liquidate = config.get("liquidate_coins")
+        self.liquidate_coins = (
+            [str(c).upper() for c in raw_liquidate]
+            if isinstance(raw_liquidate, (list, tuple))
+            else []
+        )
         self.protective_enabled = bool(settings.EXCHANGE_PROTECTIVE_STOP)
         self.stop_event = False
+        self._closed_this_cycle = False
         self.run_id: Optional[int] = None
         self.binance = None
         self.araclar = None
@@ -122,6 +140,9 @@ class TradingEngine:
             "cash": self.cash_start,
             "initial_cash": self.cash_start,
             "position": None,
+            # Çoklu pozisyon: {coin: pozisyon}. Tek pozisyonlu botlarda boş
+            # kalır; `position` alanı geriye dönük uyumluluk için tutulur.
+            "positions": {},
             "total_realized_pnl": 0.0,
             "trade_count": 0,
             "started_at": utcnow(),
@@ -138,8 +159,98 @@ class TradingEngine:
             existing["period"] = self.period
             existing.setdefault("pending_exit", None)
             existing.setdefault("exit_reasons", {})
+            self._migrate_positions(existing)
             return existing
         return self._default_state()
+
+    @staticmethod
+    def _migrate_positions(state: Dict[str, Any]) -> None:
+        """Eski tek-pozisyon kaydını çoklu pozisyon sözlüğüne taşır."""
+        positions = state.get("positions")
+        if not isinstance(positions, dict):
+            positions = {}
+        legacy = state.get("position")
+        if isinstance(legacy, dict) and legacy.get("coin"):
+            positions.setdefault(str(legacy["coin"]), legacy)
+        state["positions"] = positions
+        # Bekleyen çıkış da coin bazına taşınır.
+        pendings = state.get("pending_exits")
+        if not isinstance(pendings, dict):
+            pendings = {}
+        legacy_pending = state.get("pending_exit")
+        if isinstance(legacy_pending, dict) and legacy_pending.get("reason"):
+            coin = str(legacy_pending.get("coin") or "")
+            if not coin and positions:
+                coin = next(iter(positions))
+            if coin:
+                pendings.setdefault(coin, legacy_pending)
+        state["pending_exits"] = pendings
+
+    # ------------------------------------------------------------------
+    # Pozisyon yardımcıları (tek ve çoklu pozisyon aynı kodla çalışır)
+    # ------------------------------------------------------------------
+    def _positions(self) -> Dict[str, Dict[str, Any]]:
+        """Açık pozisyonlar (coin → pozisyon). Eski kayıt otomatik taşınır."""
+        positions = self.state.get("positions")
+        if not isinstance(positions, dict):
+            positions = {}
+            self.state["positions"] = positions
+        # Eski sürüm/elle kurulmuş durum: tek `position` alanı dolu ama
+        # sözlükte yoksa taşınır. Her çağrıda kontrol edilir; maliyeti ihmal
+        # edilebilir ve testler/eski durum dosyaları bozulmaz.
+        legacy = self.state.get("position")
+        if (
+            isinstance(legacy, dict)
+            and legacy.get("coin")
+            and str(legacy["coin"]) not in positions
+        ):
+            positions[str(legacy["coin"])] = legacy
+        return positions
+
+    def _remove_position(self, coin: str) -> None:
+        """Pozisyonu hem sözlükten hem eski tek-pozisyon alanından siler."""
+        self._positions().pop(str(coin), None)
+        legacy = self.state.get("position")
+        if isinstance(legacy, dict) and str(legacy.get("coin") or "") == str(coin):
+            self.state["position"] = None
+        self._sync_primary_position()
+
+    def _position_by_coin(self, coin: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Coin verilmişse o pozisyon; verilmemişse ilk açık pozisyon."""
+        positions = self._positions()
+        if coin:
+            return positions.get(str(coin))
+        if not positions:
+            return None
+        return next(iter(positions.values()))
+
+    def _open_value(self) -> float:
+        """Açık pozisyonların piyasa değeri (son bilinen fiyatlarla)."""
+        total = 0.0
+        for position in self._positions().values():
+            qty = float(position.get("quantity") or 0)
+            price = float(
+                position.get("last_price") or position.get("entry_price") or 0
+            )
+            total += qty * price
+        return total
+
+    def _sync_primary_position(self) -> None:
+        """``state["position"]`` alanını en eski pozisyonla eşitler.
+
+        Panel ve eski kod tek pozisyonu bu alandan okur; çoklu pozisyonda
+        alan "birincil" pozisyonu gösterir, tüm liste ``positions`` alanında
+        tutulur.
+        """
+        positions = self.state.get("positions")
+        if not isinstance(positions, dict) or not positions:
+            self.state["position"] = None
+            return
+        primary = min(
+            positions.values(),
+            key=lambda item: str(item.get("opened_at") or ""),
+        )
+        self.state["position"] = primary
 
     def _save_state(self) -> None:
         # Kuruş yuvarlaması nakdi eksiye düşürebiliyordu; anlamlı bir borç
@@ -151,6 +262,9 @@ class TradingEngine:
         if -1.0 < cash < 0.0:
             self.state["cash"] = 0.0
         self.state["last_update"] = utcnow()
+        # Yazmadan önce tek-pozisyon aynasını güncelle: dosyayı okuyan panel ve
+        # eski sürümler tutarlı bir `position` alanı görsün.
+        self._sync_primary_position()
         bot_state.save_state(self.bot_id, self.state)
 
     def heartbeat(self) -> None:
@@ -323,8 +437,7 @@ class TradingEngine:
         usdt = float((balances.get("USDT") or {}).get("free", 0.0))
 
         tolerance = max(0.1, float(settings.RECONCILE_TOLERANCE_PCT)) / 100.0
-        position = self.state.get("position")
-        if position:
+        for position in self._positions().values():
             asset = exchange.asset_of(position["coin"])
             entry = balances.get(asset) or {"free": 0.0, "locked": 0.0}
             actual = float(entry.get("free", 0.0)) + float(entry.get("locked", 0.0))
@@ -425,6 +538,13 @@ class TradingEngine:
         self._start_run()
         if self.mode == "live":
             self._warn_shared_account()
+            # Elde coin varsa ve kullanıcı istediyse önce nakde çevir: aksi
+            # halde nakit 0 olduğu için bot hiç işlem açamaz ve mutabakat
+            # "USDT uyuşmazlığı" verip botu durdurur.
+            try:
+                self._liquidate_on_start()
+            except Exception as exc:  # noqa: BLE001 - likidasyon botu durdurmasın
+                self._log(self.bot_id, f"Başlangıç satışı yapılamadı: {exc}", "error")
             issues = self._reconcile_live()
             if issues:
                 self.state["reconciliation_required"] = True
@@ -461,20 +581,36 @@ class TradingEngine:
             print(f"[save_state] durum yazılamadı: {exc}", flush=True)
 
     def _run_cycle(self) -> None:
+        # Bu turda pozisyon kapatıldıysa aynı mumda yeni giriş yapılmaz:
+        # komisyon erozyonunu ve "stop oldu, hemen tekrar girdi" davranışını
+        # önler. Cooldown ayarına ek bir güvenliktir.
+        self._closed_this_cycle = False
         # Panelden gelen manuel satış isteği her şeyden önce uygulanır.
         if self._handle_sell_request():
             return
-        # Önceki turda başarısız olan çıkış kararı varsa tekrar denenir
+        # Önceki turda başarısız olan çıkış kararları tekrar denenir
         # (mum kapanışı beklenmez; karar kalıcıdır).
         if self._process_pending_exit():
             return
         # Canlı modda borsa gerçeği yerel kayda göre önceliklidir:
-        # kullanıcı elle satış yaptıysa pozisyon burada kapatılır.
-        if self.mode == "live" and self.state.get("position"):
+        # kullanıcı elle satış yaptıysa pozisyonlar burada kapatılır.
+        if self.mode == "live" and self._positions():
             self._sync_live_position()
-        if self.state.get("position"):
-            self._manage_position()
-        else:
+        # Açık pozisyonların tamamı ayrı ayrı yönetilir (tek pozisyonda da
+        # aynı yol çalışır; `positions` sözlüğünde tek kayıt olur).
+        for coin in list(self._positions().keys()):
+            if self.stop_event or bot_state.stop_requested(self.bot_id):
+                return
+            if not self._position_by_coin(coin):
+                continue
+            try:
+                self._manage_position(coin)
+            except Exception as exc:  # noqa: BLE001 - bir coin diğerlerini durdurmasın
+                self._log(self.bot_id, f"{coin} pozisyon yönetimi hatası: {exc}", "error")
+        # Yeni girişler: boş yer ve bütçe varsa taranır.
+        if self._closed_this_cycle:
+            return
+        if len(self._positions()) < self.portfolio["max_positions"]:
             self._scan_for_entry()
 
     def _loop(self) -> None:
@@ -534,7 +670,7 @@ class TradingEngine:
                 return float(live)
         except Exception:  # noqa: BLE001 - fiyat servisi geçici olarak kapalı olabilir
             pass
-        position = self.state.get("position") or {}
+        position = self._position_by_coin(coin) or {}
         try:
             data = self._data(coin)
             return float(data["close"][-1])
@@ -553,8 +689,8 @@ class TradingEngine:
         request = bot_state.sell_requested(self.bot_id)
         if request is None:
             return False
-        position = self.state.get("position")
-        if not position:
+        positions = self._positions()
+        if not positions:
             self._log(
                 self.bot_id,
                 "Manuel satış isteği alındı ama açık pozisyon yok",
@@ -562,9 +698,14 @@ class TradingEngine:
             )
             bot_state.clear_sell(self.bot_id)
             return False
-        if not self.state.get("pending_exit"):
-            coin = str(position.get("coin") or "")
-            price = float(request.get("price") or 0)
+        # İstek belirli bir coin istiyorsa yalnızca o kapatılır; aksi halde
+        # (panel "sat" düğmesi) tüm açık pozisyonlar kapatılır.
+        wanted = str(request.get("coin") or "").strip().upper()
+        targets = [wanted] if wanted and wanted in positions else list(positions.keys())
+        for coin in targets:
+            if coin in self._pending_exits():
+                continue
+            price = float(request.get("price") or 0.0) if len(targets) == 1 else 0.0
             if price <= 0:
                 price = self._last_price(coin)
             self._log(
@@ -572,22 +713,49 @@ class TradingEngine:
                 f"Manuel satış isteği alındı: {coin} @ {price:.8f}",
                 "info",
             )
-            self._request_exit("manuel", price)
-        else:
-            # Kullanıcı açıkça satış istedi: bekleyen çıkışın nedeni "manuel" olur.
-            pending = self.state["pending_exit"]
+            self._request_exit("manuel", price, coin=coin)
+        # Kullanıcı açıkça satış istedi: bekleyen çıkışların nedeni "manuel" olur.
+        for pending in self._pending_exits().values():
             if isinstance(pending, dict) and pending.get("reason") != "manuel":
                 pending["reason"] = "manuel"
-                self._safe_save_state()
+        self._safe_save_state()
         handled = self._process_pending_exit()
-        if not self.state.get("pending_exit"):
+        if not self._pending_exits():
             bot_state.clear_sell(self.bot_id)
         return handled
 
     # ------------------------------------------------------------------
     # Kalıcı çıkış (satılamadıysa tekrar dene)
     # ------------------------------------------------------------------
-    def _request_exit(self, reason: str, price: Optional[float] = None) -> None:
+    def _pending_exits(self) -> Dict[str, Dict[str, Any]]:
+        """Bekleyen çıkışlar (coin → kayıt). Eski tek kayıt otomatik taşınır."""
+        pendings = self.state.get("pending_exits")
+        if not isinstance(pendings, dict):
+            pendings = {}
+            legacy = self.state.get("pending_exit")
+            if isinstance(legacy, dict) and legacy.get("reason"):
+                coin = str(legacy.get("coin") or "")
+                if not coin and self._positions():
+                    coin = next(iter(self._positions()))
+                if coin:
+                    pendings[coin] = legacy
+            self.state["pending_exits"] = pendings
+        return pendings
+
+    def _sync_pending_mirror(self) -> None:
+        """``state["pending_exit"]`` alanını ilk bekleyen çıkışla eşitler."""
+        pendings = self.state.get("pending_exits")
+        if isinstance(pendings, dict) and pendings:
+            coin, pending = next(iter(pendings.items()))
+            if isinstance(pending, dict):
+                pending.setdefault("coin", coin)
+            self.state["pending_exit"] = pending
+        else:
+            self.state["pending_exit"] = None
+
+    def _request_exit(
+        self, reason: str, price: Optional[float] = None, coin: Optional[str] = None
+    ) -> None:
         """Çıkış kararını **emirden önce** diske yazar.
 
         Bot süreci çökse veya emir reddedilse bile karar kaybolmaz; ``_wait_for_candle``
@@ -595,14 +763,21 @@ class TradingEngine:
         çağrılar deneme sayacını sıfırlamaz (bildirim tekrarı olmasın).
         """
         reason = reason or "signal"
-        existing = self.state.get("pending_exit")
+        position = self._position_by_coin(coin)
+        target = coin or str((position or {}).get("coin") or "")
+        if not target:
+            return
+        pendings = self._pending_exits()
+        existing = pendings.get(target)
         if isinstance(existing, dict) and existing.get("reason") == reason:
             # Fiyat bilgisi tazelenir; sayaç ve bildirim durumu korunur.
             if price:
                 existing["price"] = float(price)
+            self._sync_pending_mirror()
             self._safe_save_state()
             return
-        self.state["pending_exit"] = {
+        pendings[target] = {
+            "coin": target,
             "reason": reason,
             "price": float(price) if price else None,
             "created_at": utcnow(),
@@ -610,27 +785,51 @@ class TradingEngine:
             "last_attempt": 0.0,
             "notified": False,
         }
+        self._sync_pending_mirror()
         self._safe_save_state()
 
-    def _clear_pending_exit(self) -> None:
-        if self.state.get("pending_exit") is not None:
-            self.state["pending_exit"] = None
-            self._safe_save_state()
+    def _clear_pending_exit(self, coin: Optional[str] = None) -> None:
+        if coin:
+            self._pending_exits().pop(str(coin), None)
+        else:
+            self.state["pending_exits"] = {}
+        self._sync_pending_mirror()
+        self._safe_save_state()
 
     def _process_pending_exit(self) -> bool:
-        """Bekleyen çıkışı (varsa) dener.
+        """Bekleyen çıkışları (varsa) dener.
 
         Döndürür: bekleyen çıkış var mı (başarılı, bekliyor veya başarısız).
         """
-        pending = self.state.get("pending_exit")
-        if not pending:
+        pendings = self._pending_exits()
+        if not pendings:
+            self._sync_pending_mirror()
             return False
-        position = self.state.get("position")
-        if not position:
-            self._clear_pending_exit()
+        # Pozisyonu kapanmış kayıtları temizle (ör. harici satış).
+        for coin in list(pendings.keys()):
+            if not self._position_by_coin(coin):
+                pendings.pop(coin, None)
+        if not pendings:
+            self._sync_pending_mirror()
+            self._safe_save_state()
             return False
+        handled = False
+        for coin in list(pendings.keys()):
+            if self.stop_event or bot_state.stop_requested(self.bot_id):
+                break
+            if self._process_one_pending_exit(coin):
+                handled = True
+        self._sync_pending_mirror()
+        return handled
+
+    def _process_one_pending_exit(self, coin: str) -> bool:
+        pending = self._pending_exits().get(coin)
         if not isinstance(pending, dict):
-            self._clear_pending_exit()
+            self._pending_exits().pop(coin, None)
+            return False
+        position = self._position_by_coin(coin)
+        if not position:
+            self._pending_exits().pop(coin, None)
             return False
 
         now = time.time()
@@ -653,21 +852,22 @@ class TradingEngine:
         pending["attempts"] = attempts + 1
         pending["last_attempt"] = now
         pending["price"] = float(price)
-        self.state["pending_exit"] = pending
+        self._pending_exits()[coin] = pending
+        self._sync_pending_mirror()
         self._safe_save_state()
 
-        ok = self._close_position(price, str(pending.get("reason") or "signal"))
+        ok = self._close_position(price, str(pending.get("reason") or "signal"), coin=coin)
         if ok:
-            self._clear_pending_exit()
-            bot_state.clear_sell(self.bot_id)
+            self._clear_pending_exit(coin)
             return True
 
-        pending = self.state.get("pending_exit") or pending
+        pending = self._pending_exits().get(coin) or pending
         attempts = int(pending.get("attempts") or 0)
         # 3. denemeden sonra kullanıcıya haber ver; her 20 denemede bir hatırlat.
         if attempts >= 3 and (not pending.get("notified") or attempts % 20 == 0):
             pending["notified"] = True
-            self.state["pending_exit"] = pending
+            self._pending_exits()[coin] = pending
+            self._sync_pending_mirror()
             self._safe_save_state()
             try:
                 notifier.send(
@@ -705,7 +905,7 @@ class TradingEngine:
             except Exception as exc:  # noqa: BLE001
                 self._log(self.bot_id, f"Satış tekrar denemesi hatası: {exc}", "error")
             # Mum bekleme sırasında da elle satışı yakala (yaklaşık 30 saniyede bir).
-            if self.mode == "live" and self.state.get("position"):
+            if self.mode == "live" and self._positions():
                 if time.time() - last_sync >= 30:
                     last_sync = time.time()
                     try:
@@ -776,6 +976,170 @@ class TradingEngine:
             return {}
 
     # ------------------------------------------------------------------
+    # Başlangıç: eldeki coinleri nakde çevir
+    # ------------------------------------------------------------------
+    def _exchange_holdings(self) -> list:
+        """Borsadaki (botun evrenindeki) coinler ve güncel USDT değerleri."""
+        from app import holdings as holdings_rules
+
+        balances = self._account_balances()
+        if balances is None:
+            return []
+        targets = self.liquidate_coins or list(self.coins)
+        prices: Dict[str, float] = {}
+        for coin in targets:
+            try:
+                price = float(self._last_price(coin) or 0)
+            except Exception:  # noqa: BLE001
+                price = 0.0
+            if price > 0:
+                prices[coin] = price
+        return holdings_rules.spot_holdings(balances, prices, coins=targets)
+
+    def _liquidate_on_start(self) -> None:
+        """Eldeki coinleri piyasa fiyatından satar ve nakdi sermaye yazar.
+
+        Yalnızca **bir kez** çalışır (``liquidation_done`` bayrağı). Botun
+        evrenindeki (veya ``liquidate_coins`` ile seçilen) coinler satılır;
+        ilgisiz varlıklara dokunulmaz. Satış sonrası nakit, borsadaki gerçek
+        USDT bakiyesidir — böylece ilk mutabakat hata vermez.
+
+        İlk çalıştırmada (henüz işlem yokken) ``initial_cash`` de bu tutara
+        çekilir; K/Z ölçümü botun gerçekten başladığı andan itibaren yapılır.
+        """
+        if self.mode != "live" or not self.liquidate_on_start:
+            return
+        if self.state.get("liquidation_done"):
+            return
+
+        from app import holdings as holdings_rules
+
+        rows = self._exchange_holdings()
+        targets = holdings_rules.liquidation_targets(rows)
+        if not targets:
+            self._log(
+                self.bot_id,
+                "Başlangıç satışı: satılacak coin yok (nakit veya toz bakiye)",
+                "info",
+            )
+            self.state["liquidation_done"] = True
+            self.state["liquidation_report"] = {"sold": [], "total_usdt": 0.0}
+            self._safe_save_state()
+            return
+
+        sold = []
+        for item in targets:
+            coin = item["coin"]
+            qty = float(item["sell_quantity"])
+            if self.stop_event or bot_state.stop_requested(self.bot_id):
+                break
+            filters = self._filters(coin)
+            qty = exchange.round_step(qty, filters.get("step_size") or 0.0)
+            min_qty = float(filters.get("min_qty") or 0.0)
+            min_notional = float(
+                filters.get("min_notional") or exchange.DEFAULT_MIN_NOTIONAL
+            )
+            if qty <= 0 or (min_qty > 0 and qty < min_qty):
+                self._log(
+                    self.bot_id,
+                    f"Başlangıç satışı atlandı {coin}: miktar filtre altında ({qty:g})",
+                    "warning",
+                )
+                continue
+            if qty * float(item["price"]) < min_notional:
+                self._log(
+                    self.bot_id,
+                    f"Başlangıç satışı atlandı {coin}: {qty * item['price']:.2f} USDT "
+                    f"< min {min_notional:g}",
+                    "warning",
+                )
+                continue
+            self._log(
+                self.bot_id,
+                f"Başlangıç satışı: {coin} {qty:g} adet piyasa fiyatından satılıyor "
+                f"(~{item['value_usdt']:.2f} USDT)",
+                "info",
+            )
+            try:
+                self._cancel_protective(coin)
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                with account_lock.live_account_lock():
+                    order = self._submit_order("SELL", coin, qty=qty)
+            except Exception as exc:  # noqa: BLE001 - tek coin hatası diğerlerini durdurmasın
+                self._order_failure("Başlangıç satışı", coin, exc, notify=False)
+                continue
+            if not isinstance(order, dict):
+                self._log(
+                    self.bot_id, f"Başlangıç satışı yanıtı okunamadı: {coin}", "error"
+                )
+                continue
+            executed = exchange.order_quantity(order, qty)
+            quote = exchange.order_quote(order, executed * float(item["price"]))
+            if executed <= 0:
+                self._log(self.bot_id, f"Başlangıç satışı gerçekleşmedi: {coin}", "warning")
+                continue
+            avg = quote / executed if executed else float(item["price"])
+            try:
+                self._record_trade(
+                    coin, "SELL", executed, avg, quote * self.fee,
+                    str(order.get("orderId")), "baslangic-satisi", None,
+                )
+            except Exception as exc:  # noqa: BLE001 - emir gerçekleşti
+                self._log(
+                    self.bot_id,
+                    f"Başlangıç satışı kaydı yazılamadı {coin}: {exc}",
+                    "warning",
+                )
+            sold.append({"coin": coin, "quantity": round(executed, 12),
+                         "price": round(avg, 10), "usdt": round(quote, 2)})
+
+        # Nakit = borsadaki gerçek USDT (satışların toplamı değil).
+        balances = self._account_balances()
+        usdt = None
+        if balances is not None:
+            usdt = float((balances.get("USDT") or {}).get("free", 0.0))
+        total_sold = sum(item["usdt"] for item in sold)
+        if usdt is not None:
+            self.state["cash"] = round(usdt, 8)
+            if int(self.state.get("trade_count") or 0) <= len(sold):
+                # Henüz gerçek işlem yok: sermaye satıştan elde edilen nakit.
+                self.state["initial_cash"] = round(usdt, 8)
+        else:
+            self.state["cash"] = round(
+                float(self.state.get("cash") or 0) + total_sold, 8
+            )
+        self.state["liquidation_done"] = True
+        self.state["liquidation_report"] = {
+            "sold": sold,
+            "total_usdt": round(total_sold, 2),
+            "cash_after": round(float(self.state.get("cash") or 0), 2),
+            "at": utcnow(),
+        }
+        self._save_state()
+        self._log(
+            self.bot_id,
+            f"Başlangıç satışı tamam: {len(sold)} coin, {total_sold:.2f} USDT · "
+            f"kullanılabilir nakit {float(self.state.get('cash') or 0):.2f} USDT",
+            "info",
+        )
+        try:
+            notifier.send(
+                f"Başlangıç Satışı | {self.bot_name}",
+                "Satılanlar:\n"
+                + "\n".join(
+                    f"• {item['coin']}: {item['quantity']:g} @ {item['price']:.8f} "
+                    f"→ {item['usdt']:.2f} USDT"
+                    for item in sold
+                )
+                + f"\n\nKullanılabilir nakit: {float(self.state.get('cash') or 0):.2f} USDT",
+                kind="sell",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------------
     # Harici (manuel) işlem takibi — yalnızca canlı mod
     # ------------------------------------------------------------------
     @staticmethod
@@ -810,7 +1174,7 @@ class TradingEngine:
         OCO kullanılıyorsa iki bacak da kontrol edilir: stop bacağı ``stop``,
         kâr al bacağı ``take-profit`` olarak kaydedilir.
         """
-        position = self.state.get("position") or {}
+        position = self._position_by_coin(coin) or {}
         legs = (
             (position.get("protective_order_id"), "stop"),
             (position.get("protective_tp_order_id"), "take-profit"),
@@ -831,22 +1195,37 @@ class TradingEngine:
                 return (quote / executed, reason)
         return None
 
-    def _sync_live_position(self) -> List[str]:
+    def _sync_live_position(self, coin: Optional[str] = None) -> List[str]:
         """Borsadaki gerçek miktarla yerel pozisyonu senkronlar.
 
         - Coin tamamen satılmışsa (elle satış) pozisyon kapatılır, gerçek nakit
           yazılır ve işlem geçmişine "manuel" nedenli SAT olarak eklenir.
         - Kısmi satışta kalan miktar yerel kayda işlenir.
         - Harici alım yapılmışsa (yerelde olmayan miktar) yerel miktar güncellenir.
+        ``coin`` verilmezse tüm açık pozisyonlar senkronlanır.
         Döndürür: yapılan düzeltmelerin okunur listesi.
         """
         if self.mode != "live":
             return []
-        position = self.state.get("position")
-        if not position:
+        coins = [coin] if coin else list(self._positions().keys())
+        if not coins:
             return []
         balances = self._account_balances()
         if balances is None:
+            return []
+        changes: List[str] = []
+        for one in coins:
+            if self.stop_event or bot_state.stop_requested(self.bot_id):
+                break
+            try:
+                changes.extend(self._sync_one_live_position(one, balances))
+            except Exception as exc:  # noqa: BLE001 - bir coin diğerini durdurmasın
+                self._log(self.bot_id, f"{one} senkron hatası: {exc}", "warning")
+        return changes
+
+    def _sync_one_live_position(self, coin: str, balances) -> List[str]:
+        position = self._position_by_coin(coin)
+        if not position:
             return []
         coin = str(position.get("coin") or "")
         asset = self._asset_of(coin)
@@ -871,7 +1250,7 @@ class TradingEngine:
             return [f"{coin}: manuel satış algılandı, pozisyon kapatıldı"]
         if actual < local * 0.98:
             sold = local - actual
-            price = self._external_exit_price(usdt, local, sold)
+            price = self._external_exit_price(usdt, local, sold, coin=coin)
             entry_price = float(position.get("entry_price") or 0)
             fee_amount = sold * price * self.fee
             self.state["cash"] = round(usdt, 8)
@@ -929,13 +1308,15 @@ class TradingEngine:
             self._log(self.bot_id, changes[-1], "warning")
         return changes
 
-    def _external_exit_price(self, usdt: float, local_qty: float, sold_qty: float) -> float:
+    def _external_exit_price(
+        self, usdt: float, local_qty: float, sold_qty: float, coin: Optional[str] = None
+    ) -> float:
         """Manuel satışta gerçekleşen fiyatı tahmin eder.
 
         Nakit artışı (borsadaki USDT − yerel nakit) satılan miktara bölünür;
         bu makul değilse canlı/mum fiyatına düşülür.
         """
-        position = self.state.get("position") or {}
+        position = self._position_by_coin(coin) or {}
         local_cash = float(self.state.get("cash") or 0.0)
         proceeds = usdt - local_cash
         reference = float(position.get("last_price") or position.get("entry_price") or 0.0)
@@ -952,11 +1333,15 @@ class TradingEngine:
         except Exception:
             return 0.0
 
-    def _apply_cooldown(self, pnl_pct: float) -> None:
+    def _apply_cooldown(self, pnl_pct: float, coin: Optional[str] = None) -> None:
         """Kapanış sonrası bekleme uygular.
 
         `cooldown_min_loss_pct` > 0 ise bekleme yalnızca zarar bu yüzdeye
         ulaştığında devreye girer; küçük/kârlı çıkışlarda bot hemen devam eder.
+
+        Bekleme **coin bazındadır**: çoklu pozisyonlu botta bir coinden
+        çıkmak diğer coinlerdeki fırsatları engellemez. Tek pozisyonlu
+        botlarda eski davranış (tüm bot bekler) korunur.
         """
         cooldown = int(self.risk.get("cooldown") or 0)
         if cooldown <= 0:
@@ -969,12 +1354,32 @@ class TradingEngine:
                 "debug",
             )
             return
-        self.state["cooldown_until"] = int(self.state.get("candle_seq", 0)) + cooldown
+        until = int(self.state.get("candle_seq", 0)) + cooldown
+        if coin and self.portfolio["max_positions"] > 1:
+            # Çoklu pozisyon: bekleme yalnızca bu coini bağlar.
+            cooldowns = self.state.setdefault("cooldowns", {})
+            cooldowns[str(coin)] = until
+        else:
+            self.state["cooldown_until"] = until
         self._log(
             self.bot_id,
-            f"Cooldown başladı: {cooldown} mum (K/Z {pnl_pct:+.2f}%)",
+            f"Cooldown başladı: {cooldown} mum (K/Z {pnl_pct:+.2f}%)"
+            + (f" · {coin}" if coin else ""),
             "info",
         )
+
+    def _in_cooldown(self, coin: str) -> bool:
+        """Bu coin için bekleme süresi sürüyor mu?"""
+        seq = int(self.state.get("candle_seq", 0))
+        cooldowns = self.state.get("cooldowns")
+        if isinstance(cooldowns, dict) and coin in cooldowns:
+            if seq <= int(cooldowns.get(coin) or -1):
+                return True
+            cooldowns.pop(coin, None)
+        if self.portfolio["max_positions"] > 1:
+            # Çoklu pozisyonda global bekleme yok; yalnızca coin bazlı.
+            return False
+        return seq <= int(self.state.get("cooldown_until", -1))
 
     def _close_manually(
         self,
@@ -985,10 +1390,14 @@ class TradingEngine:
         price_override: Optional[float] = None,
     ) -> None:
         """Borsada elle satılmış (veya koruyucu stop tetiklenmiş) pozisyonu kapatır."""
-        position = self.state["position"]
+        position = self._position_by_coin(coin)
+        if not position:
+            return
         self._cancel_protective(coin)
         entry_price = float(position.get("entry_price") or 0)
-        price = float(price_override or 0) or self._external_exit_price(usdt, local_qty, local_qty)
+        price = float(price_override or 0) or self._external_exit_price(
+            usdt, local_qty, local_qty, coin=coin
+        )
         labels = {
             "stop": "STOP (borsa)",
             "take-profit": "KÂR AL (borsa)",
@@ -1008,12 +1417,13 @@ class TradingEngine:
             "WHERE bot_id=? AND coin=? AND status='open'",
             (utcnow(), price, pnl_pct, self.bot_id, coin),
         )
-        self.state["position"] = None
-        self.state["pending_exit"] = None
+        self._remove_position(coin)
+        self._pending_exits().pop(coin, None)
+        self._closed_this_cycle = True
         # Çıkış nedeni dağılımı (panelde gösterilir).
         counters = self.state.setdefault("exit_reasons", {})
         counters[reason or "manuel"] = int(counters.get(reason or "manuel", 0)) + 1
-        self._apply_cooldown(pnl_pct)
+        self._apply_cooldown(pnl_pct, coin=coin)
         self._save_state()
         self._log(
             self.bot_id,
@@ -1033,17 +1443,8 @@ class TradingEngine:
     # Giriş
     # ------------------------------------------------------------------
     def _mark_to_market(self) -> float:
-        """Botun anlık özkaynağı: nakit + açık pozisyonun piyasa değeri."""
-        cash = float(self.state.get("cash") or 0.0)
-        position = self.state.get("position")
-        if not position:
-            return cash
-        try:
-            mark = float(position.get("last_price") or position.get("entry_price") or 0.0)
-            qty = float(position.get("quantity") or 0.0)
-            return cash + qty * mark
-        except (TypeError, ValueError):
-            return cash
+        """Botun anlık özkaynağı: nakit + tüm açık pozisyonların piyasa değeri."""
+        return float(self.state.get("cash") or 0.0) + self._open_value()
 
     def _daily_loss_ok(self) -> bool:
         """Günlük zarar limiti aşıldı mı? (``daily_loss_limit_pct``)
@@ -1133,10 +1534,17 @@ class TradingEngine:
         coinlist = self._coinlist()
         if not coinlist:
             return
+        # Açık pozisyonu (yerel) ve canlıda borsada tutulan varlıkları atla;
+        # ayrıca cooldown'daki coinler taranmaz.
         owned = self._owned_coins()
-        candidates = [c for c in coinlist if c not in owned]
+        held = set(self._positions().keys())
+        candidates = [
+            c for c in coinlist
+            if c not in owned and c not in held and not self._in_cooldown(c)
+        ]
         if not candidates:
             return
+        hits: List[Dict[str, Any]] = []
         with ThreadPoolExecutor(max_workers=min(10, len(candidates))) as executor:
             futures = {executor.submit(self._check_coin, coin): coin for coin in candidates}
             for future in as_completed(futures):
@@ -1149,8 +1557,66 @@ class TradingEngine:
                     self._log(self.bot_id, f"{coin} kontrol hatası: {exc}", "warning")
                     continue
                 if hit:
-                    self._open_position(coin, hit["data"], hit["evaluator"], hit["result"])
-                    return        self._log(self.bot_id, f"Tarama bitti: {len(candidates)} coin, alım sinyali yok", "debug")
+                    hits.append(hit)
+        if not hits:
+            self._log(
+                self.bot_id, f"Tarama bitti: {len(candidates)} coin, alım sinyali yok", "debug"
+            )
+            return
+        if self.portfolio["max_positions"] <= 1 and not self.portfolio["conviction_sizing"]:
+            # Tek pozisyon + sabit boyut: eski davranış (ilk sinyal).
+            hit = hits[0]
+            self._open_position(hit["coin"], hit["data"], hit["evaluator"], hit["result"], hit)
+            return
+        self._open_ranked(hits)
+
+    def _open_ranked(self, hits: List[Dict[str, Any]]) -> None:
+        """Sinyalleri inanç puanına göre sıralayıp bütçeyi fırsatlara dağıtır.
+
+        En güçlü sinyal önce denenir; her giriş kalan bütçeden bir oran alır.
+        Yer/bütçe kalmadığında durur (bot nakitte bekler, sermaye parçalanmaz).
+        """
+        from app import portfolio as portfolio_rules
+
+        scored: List[Dict[str, Any]] = []
+        for hit in hits:
+            provided = hit.get("conviction")
+            if isinstance(provided, (int, float)):
+                score = round(float(provided), 4)
+            else:
+                metrics = hit.get("metrics") or {}
+                score = portfolio_rules.conviction_score(
+                    adx=metrics.get("adx"),
+                    volume_ratio=metrics.get("volume_ratio"),
+                    relative_strength_pct=metrics.get("relative_strength_pct"),
+                    price_above_ema50=metrics.get("price_above_ema50"),
+                    ema50_above_ema200=metrics.get("ema50_above_ema200"),
+                )
+            scored.append({**hit, "conviction": score})
+        scored.sort(key=lambda item: item["conviction"], reverse=True)
+
+        min_conviction = float(self.portfolio.get("min_conviction") or 0)
+        for item in scored:
+            if len(self._positions()) >= self.portfolio["max_positions"]:
+                break
+            if self.stop_event or bot_state.stop_requested(self.bot_id):
+                return
+            if item["conviction"] < min_conviction:
+                self._log(
+                    self.bot_id,
+                    f"{item['coin']} atlandı: inanç {item['conviction']:.2f} < "
+                    f"eşik {min_conviction:.2f}",
+                    "debug",
+                )
+                continue
+            opened = self._open_position(
+                item["coin"], item["data"], item["evaluator"], item["result"], item
+            )
+            if opened is False:
+                continue
+            # Bütçe bittiyse kalan sinyaller için denemeyi bırak.
+            if float(self.state.get("cash") or 0) <= 0:
+                break
 
     def _check_coin(self, coin: str) -> Optional[Dict[str, Any]]:
         data = self._data(coin)
@@ -1170,11 +1636,157 @@ class TradingEngine:
                 if not self._passes_filters(data):
                     continue
                 self._record_signal(coin, evaluator, result, "BUY")
-                return {"data": data, "evaluator": evaluator, "result": result}
+                return {
+                    "coin": coin,
+                    "data": data,
+                    "evaluator": evaluator,
+                    "result": result,
+                    "metrics": self._entry_metrics(data, coin),
+                }
             if result.get("buy_detail"):
                 # Sadece açıklama için; DB'yi şişirmemek adına kaydetmiyoruz.
                 pass
         return None
+
+    def _entry_metrics(self, data: Dict[str, List[float]], coin: str) -> Dict[str, Any]:
+        """Giriş kalitesini ölçen göstergeler (inanç puanı için).
+
+        Hepsi **kapanmış mumdan** hesaplanır; gelecek verisi kullanılmaz.
+        Veri eksikse ilgili alan ``None`` döner ve inanç puanında nötr sayılır.
+        """
+        from core import Indikator
+
+        metrics: Dict[str, Any] = {
+            "adx": None,
+            "volume_ratio": None,
+            "relative_strength_pct": None,
+            "price_above_ema50": None,
+            "ema50_above_ema200": None,
+            "atr_pct": None,
+        }
+        close = data.get("close") or []
+        high = data.get("high") or []
+        low = data.get("low") or []
+        if len(close) < 60:
+            return metrics
+        try:
+            adx = Indikator.ADX(high, low, close)
+            if adx and adx[-1] is not None:
+                metrics["adx"] = float(adx[-1])
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            volume = data.get("volume_usdt") or data.get("volume_coin") or []
+            if len(volume) >= 21:
+                recent = [float(v or 0) for v in volume[-21:]]
+                base = sum(recent[:-1]) / 20.0
+                if base > 0:
+                    metrics["volume_ratio"] = round(recent[-1] / base, 3)
+        except (TypeError, ValueError):
+            pass
+        try:
+            if len(close) >= 61:
+                coin_return = (float(close[-1]) / float(close[-61]) - 1) * 100
+                btc_return = self._btc_return(60)
+                if btc_return is not None:
+                    metrics["relative_strength_pct"] = round(coin_return - btc_return, 2)
+        except (TypeError, ValueError, ZeroDivisionError):
+            pass
+        try:
+            ema50 = Indikator.EMA(close, 50)
+            ema200 = Indikator.EMA(close, 200)
+            if ema50 and ema50[-1] is not None:
+                metrics["price_above_ema50"] = bool(float(close[-1]) > float(ema50[-1]))
+            if ema50 and ema200 and ema50[-1] is not None and ema200[-1] is not None:
+                metrics["ema50_above_ema200"] = bool(
+                    float(ema50[-1]) > float(ema200[-1])
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        atr = self._atr_value(data)
+        if atr > 0 and close[-1]:
+            metrics["atr_pct"] = round(atr / float(close[-1]) * 100, 3)
+            # Oynaklık referansı: son 200 mumun medyan ATR yüzdesi. Rejim
+            # çarpanı "bugün normalden ne kadar oynak?" sorusunu buna göre yanıtlar.
+            try:
+                from app.strategies.registry import IndicatorCache
+                import statistics as st
+
+                series = IndicatorCache(data).compute("ATR", {"length": 14}, "value")
+                ratios = []
+                for index in range(max(0, len(series) - 200), len(series)):
+                    value = series[index]
+                    price = float(close[index]) if index < len(close) else 0.0
+                    if value and price > 0 and value == value:
+                        ratios.append(float(value) / price * 100)
+                if ratios:
+                    metrics["atr_baseline_pct"] = round(st.median(ratios), 3)
+            except Exception:  # noqa: BLE001 - referans yoksa rejim nötr kalır
+                pass
+        return metrics
+
+    def _btc_return(self, candles: int = 60) -> Optional[float]:
+        """BTC'nin son N mumdaki getirisi (yüzde). Veri yoksa ``None``."""
+        try:
+            cached = getattr(self, "_btc_ret_cache", None)
+            if isinstance(cached, dict) and cached.get("candles") == candles:
+                age = time.time() - float(cached.get("at") or 0)
+                if age < 600:
+                    return float(cached["value"])
+            data = self._data("BTCUSDT")
+            close = data.get("close") or []
+            if len(close) < candles + 1:
+                return None
+            value = (float(close[-1]) / float(close[-candles - 1]) - 1) * 100
+            self._btc_ret_cache = {
+                "candles": candles, "value": value, "at": time.time()
+            }
+            return value
+        except Exception:  # noqa: BLE001 - göreli güç ölçülemezse nötr kalır
+            return None
+
+    def _correlation_ok(self, coin: str, data: Dict[str, List[float]]) -> bool:
+        """Aday, açık pozisyonlardan biriyle aşırı korele mi?
+
+        Yüksek korelasyonlu 6 altcoin "6 pozisyon" değil, tek yönlü tek
+        bahistir; bu yüzden eşiğin üstündeki aday açılmaz. Ayar
+        ``max_correlation`` (0 = kapalı, önerilen 0,85).
+        """
+        threshold = float(self.portfolio.get("max_correlation") or 0)
+        if threshold <= 0 or not self.portfolio.get("correlation_guard"):
+            return True
+        positions = self._positions()
+        if not positions:
+            return True
+        from app import portfolio as portfolio_rules
+
+        candidate = portfolio_rules.returns_from_closes(data.get("close") or [])
+        if not candidate:
+            return True
+        open_series: Dict[str, List[float]] = {}
+        for held_coin in positions:
+            if held_coin == coin:
+                continue
+            try:
+                held = self._data(held_coin)
+                series = portfolio_rules.returns_from_closes(held.get("close") or [])
+                if series:
+                    open_series[held_coin] = series
+            except Exception:  # noqa: BLE001 - tek coin hatası korumayı bozmasın
+                continue
+        blocked = portfolio_rules.correlation_blocked(
+            candidate, open_series, threshold=threshold
+        )
+        if blocked:
+            held_coin, value = blocked
+            self._log(
+                self.bot_id,
+                f"{coin} atlandı: {held_coin} ile korelasyon {value:.2f} "
+                f"≥ eşik {threshold:.2f} (çeşitlendirme yok)",
+                "info",
+            )
+            return False
+        return True
 
     def _passes_filters(self, data: Dict[str, List[float]]) -> bool:
         from core import Indikator
@@ -1328,7 +1940,7 @@ class TradingEngine:
 
     def _cancel_protective(self, coin: str) -> None:
         """Borsadaki koruyucu emirleri iptal eder."""
-        position = self.state.get("position")
+        position = self._position_by_coin(coin)
         if position is None:
             return
         if position.get("protective_stop") and self.mode == "live":
@@ -1363,7 +1975,7 @@ class TradingEngine:
         """Canlı pozisyonda borsada koruyucu stop bırakır/günceller."""
         if self.mode != "live" or not self.protective_enabled:
             return
-        position = self.state.get("position")
+        position = self._position_by_coin(coin)
         if not position:
             return
         if stop_price is None or float(stop_price) <= 0 or qty <= 0:
@@ -1463,10 +2075,14 @@ class TradingEngine:
     # ------------------------------------------------------------------
     # Alım / Satım
     # ------------------------------------------------------------------
-    def _open_position(self, coin: str, data, evaluator, result) -> None:
+    def _open_position(
+        self, coin: str, data, evaluator, result, hit: Optional[Dict[str, Any]] = None
+    ) -> Optional[bool]:
         close = data["close"]
         price = float(close[-1])
         atr_value = self._atr_value(data)
+        metrics = (hit or {}).get("metrics") or {}
+        conviction = float((hit or {}).get("conviction") or 0.5)
         # İşlemlerden öğrenme için giriş anındaki özellik fotoğrafı. AI stratejisi
         # zaten kendi detayında gönderir; diğer stratejiler için burada üretilir.
         try:
@@ -1486,7 +2102,8 @@ class TradingEngine:
             self._log(self.bot_id, f"AI giriş özellikleri alınamadı: {exc}", "debug")
         self._log(
             self.bot_id,
-            f"ALIM sinyali: {coin} @ {price:.8f} ({self._evaluator_name(evaluator)})",
+            f"ALIM sinyali: {coin} @ {price:.8f} ({self._evaluator_name(evaluator)})"
+            + (f" · inanç {conviction:.2f}" if self.multi_position else ""),
             "info",
         )
         # Pozisyon boyutu: `risk_per_trade_pct` verilmişse stop mesafesine göre
@@ -1498,15 +2115,87 @@ class TradingEngine:
         stop_hint, _kind = risk_rules.effective_stop(
             price, atr_value, price, self.risk, period=self.period
         )
-        budget = risk_rules.position_budget(
+        # 1) Risk bazlı üst sınır: stop vurulursa kaybedilecek tutar sabit kalır.
+        risk_budget = risk_rules.position_budget(
             cash_now, price, stop_hint, self.risk, self.max_position_pct
         )
-        budget = math.floor(budget * 100) / 100
-        budget = max(0.0, min(budget, cash_now))
+        budget = risk_budget
+
+        # 2) Portföy dağıtımı: fırsat başına özkaynak oranı + inanç çarpanı.
+        from app import portfolio as portfolio_rules
+
+        if self.multi_position:
+            equity = self._mark_to_market()
+            btc_ok = self._market_regime_ok()
+            atr_pct = metrics.get("atr_pct")
+            baseline = metrics.get("atr_baseline_pct")
+            regime = portfolio_rules.regime_multiplier(
+                btc_risk_on=btc_ok,
+                atr_pct=atr_pct,
+                baseline_atr_pct=baseline,
+            )
+            # Oynaklık hedefleme: sakin coinde büyük, çok oynak coinde küçük
+            # pozisyon. Her pozisyonun portföye katkısı eşitlenir.
+            vol_scale = 1.0
+            if self.portfolio.get("vol_targeting"):
+                vol_scale = portfolio_rules.volatility_scale(
+                    atr_pct, float(self.portfolio.get("target_atr_pct") or 2.5)
+                )
+            portfolio_budget = portfolio_rules.plan_budget(
+                equity=equity,
+                cash=cash_now,
+                open_value=self._open_value(),
+                open_count=len(self._positions()),
+                cfg=self.portfolio,
+                conviction=conviction,
+                regime_mult=regime,
+                vol_scale=vol_scale,
+            )
+            budget = min(risk_budget, portfolio_budget)
+
+        # 3) İşlem öncesi ödül/risk kontrolü: tahmini kazanç, riske değmiyorsa girme.
+        min_rr = float(self.portfolio.get("min_rr") or 0)
+        if self.multi_position:
+            target = portfolio_rules.expected_target(price, atr_value, self.risk)
+            rr = portfolio_rules.reward_risk(price, stop_hint, target)
+            stop_pct = (
+                (price - stop_hint) / price * 100 if stop_hint and price else None
+            )
+            detail = f"{coin} değerlendirme: inanç {conviction:.2f}"
+            if stop_pct is not None:
+                detail += f" · stop %{stop_pct:.2f}"
+            detail += f" · tahmini ödül/risk {rr if rr is not None else '—'}"
+            self._log(self.bot_id, detail, "debug")
+            if min_rr > 0 and (rr is None or rr < min_rr):
+                self._log(
+                    self.bot_id,
+                    f"{coin} atlandı: tahmini ödül/risk {rr if rr is not None else '—'} "
+                    f"< eşik {min_rr:g}",
+                    "info",
+                )
+                return False
+
+        budget = math.floor(max(0.0, budget) * 100) / 100
+        budget = min(budget, cash_now)
+        if budget <= 0:
+            self._log(
+                self.bot_id,
+                f"{coin} alımı atlandı: uygun bütçe yok (nakit {cash_now:.2f})",
+                "debug",
+            )
+            return False
+        # 4) Çeşitlendirme: açık pozisyonlardan biriyle aşırı koreleyse açma.
+        if self.multi_position and not self._correlation_ok(coin, data):
+            return False
         if self.mode == "live":
-            self._open_live(coin, price, evaluator, result, atr_value, budget)
-        else:
-            self._open_paper(coin, price, budget, evaluator, result, atr_value)
+            return self._open_live(
+                coin, price, evaluator, result, atr_value, budget,
+                conviction=conviction,
+            )
+        return self._open_paper(
+            coin, price, budget, evaluator, result, atr_value,
+            conviction=conviction,
+        )
 
     def _atr_value(self, data) -> float:
         """Girişteki ATR(14): stop ve takipli stop seviyeleri buna göre ölçülür."""
@@ -1521,7 +2210,9 @@ class TradingEngine:
             pass
         return 0.0
 
-    def _open_paper(self, coin, price, cash_available, evaluator, result, atr_value=0.0) -> bool:
+    def _open_paper(
+        self, coin, price, cash_available, evaluator, result, atr_value=0.0, conviction=None
+    ) -> bool:
         exec_price = price * (1 + self.slippage)
         filters = self._filters(coin)
         # Harcanabilir tutar mevcut nakdi asla aşmamalı (komisyon payı dahil).
@@ -1552,7 +2243,10 @@ class TradingEngine:
             self._order_failure("Alım kaydı", coin, exc, notify=False)
             return False
         self.state["cash"] = round(cash_after, 8)
-        self._set_position(coin, qty, exec_price, evaluator, result, atr=atr_value)
+        self._set_position(
+            coin, qty, exec_price, evaluator, result, atr=atr_value,
+            conviction=conviction, budget=budget,
+        )
         notifier.send(
             f"AL | {self.bot_name}",
             f"Bot: {self.bot_name}\n{coin} alındı\nAdet: {qty}\nFiyat: {exec_price:.8f}\nMod: paper",
@@ -1560,7 +2254,9 @@ class TradingEngine:
         )
         return True
 
-    def _open_live(self, coin, price, evaluator, result, atr_value=0.0, budget=None) -> bool:
+    def _open_live(
+        self, coin, price, evaluator, result, atr_value=0.0, budget=None, conviction=None
+    ) -> bool:
         usdt = 0.0
         try:
             for item in self.binance.client.get_account()["balances"]:
@@ -1642,6 +2338,7 @@ class TradingEngine:
         self._set_position(
             coin, executed, avg, evaluator, result,
             order_id=str(order.get("orderId")), atr=atr_value,
+            conviction=conviction, budget=quote,
         )
         try:
             self._record_trade(
@@ -1668,8 +2365,19 @@ class TradingEngine:
         )
         return True
 
-    def _set_position(self, coin, qty, price, evaluator, result, order_id=None, atr=0.0) -> None:
-        self.state["position"] = {
+    def _set_position(
+        self,
+        coin,
+        qty,
+        price,
+        evaluator,
+        result,
+        order_id=None,
+        atr=0.0,
+        conviction=None,
+        budget=None,
+    ) -> None:
+        self._positions()[str(coin)] = {
             "coin": coin,
             "quantity": qty,
             "entry_price": price,
@@ -1694,8 +2402,15 @@ class TradingEngine:
             "strategy_id": evaluator.id,
             "strategy_version": evaluator.version,
             "entry_signal": result.get("buy_detail"),
+            # Giriş kalitesi ve ayrılan bütçe: sonradan "inanç arttıkça boyut
+            # gerçekten arttı mı?" sorusunu ölçebilmek için saklanır.
+            "conviction": None if conviction is None else round(float(conviction), 4),
+            "budget": None if budget is None else round(float(budget), 4),
         }
         self.state["trade_count"] = int(self.state.get("trade_count", 0)) + 1
+        # `_save_state` testlerde/özel durumlarda devre dışı olabilir; tek
+        # pozisyon aynası her hâlükârda güncellenir.
+        self._sync_primary_position()
         self._save_state()
         try:
             db.execute(
@@ -1713,28 +2428,29 @@ class TradingEngine:
             (self.bot_id, self.run_id, coin, side, qty, price, fee, order_id, self.mode, reason, pnl_pct, utcnow()),
         )
 
-    def _close_position(self, price, reason, fee_override=None) -> bool:
+    def _close_position(self, price, reason, fee_override=None, coin=None) -> bool:
         """Pozisyonu kapatır.
 
         Döndürür: kapandı mı. Emir reddedilirse pozisyon ve nakit **değişmez**;
         karar ``pending_exit`` olarak kalır, ``_process_pending_exit`` tekrar dener.
         """
-        position = self.state.get("position")
+        position = self._position_by_coin(coin)
         if not position:
-            self.state["pending_exit"] = None
+            if coin:
+                self._clear_pending_exit(coin)
             return True
-        coin = position["coin"]
+        coin = str(position["coin"])
         entry = float(position["entry_price"])
         qty_local = float(position.get("quantity") or 0)
         if qty_local <= 0:
-            self.state["position"] = None
-            self.state["pending_exit"] = None
+            self._remove_position(coin)
+            self._clear_pending_exit(coin)
             self._save_state()
             return True
 
         # Karar emirden ÖNCE kalıcı yazılır: süreç çökse bile kaybolmaz.
-        if not self.state.get("pending_exit"):
-            self._request_exit(reason, price)
+        if coin not in self._pending_exits():
+            self._request_exit(reason, price, coin=coin)
 
         # Satış için borsadaki koruyucu emir iptal edilir; satış başarısız olursa
         # pozisyon korumasız kalmasın diye tekrar kurulur.
@@ -1755,9 +2471,9 @@ class TradingEngine:
                         f"{coin} için borsada satılabilir bakiye yok; harici satış varsayılıyor",
                         "warning",
                     )
-                    self._sync_live_position()
-                    if self.state.get("position") is None:
-                        self._clear_pending_exit()
+                    self._sync_live_position(coin)
+                    if self._position_by_coin(coin) is None:
+                        self._clear_pending_exit(coin)
                         return True
                     raise RuntimeError("borsada satılabilir bakiye yok")
                 qty = min(float(free), qty_local) if free is not None else qty_local
@@ -1869,14 +2585,15 @@ class TradingEngine:
             )
         except Exception as exc:  # noqa: BLE001 - kayıt hatası kapanışı engellemesin
             self._log(self.bot_id, f"Pozisyon kaydı kapatılamadı {coin}: {exc}", "error")
-        self.state["position"] = None
-        self.state["pending_exit"] = None
+        self._remove_position(coin)
+        self._pending_exits().pop(coin, None)
+        self._closed_this_cycle = True
         self.state["last_error"] = None
         # Çıkış nedeni dağılımı (panelde gösterilir).
         counters = self.state.setdefault("exit_reasons", {})
         counters[reason or "signal"] = int(counters.get(reason or "signal", 0)) + 1
         # Stop/kâr sonrası hemen yeniden girişi engelle (komisyon erozyonu).
-        self._apply_cooldown(pnl_pct)
+        self._apply_cooldown(pnl_pct, coin=coin)
         self._save_state()
         self._log(
             self.bot_id,
@@ -1890,14 +2607,14 @@ class TradingEngine:
         )
         return True
 
-    def _partial_close(self, price, reason, fraction) -> bool:
+    def _partial_close(self, price, reason, fraction, coin=None) -> bool:
         """Pozisyonun bir kısmını satar; kalan kısım takibe devam eder.
 
         Kısmi satıştan sonra stop en az giriş fiyatına çekilir (``stop_floor``),
         yani kalan pozisyon kâr garantili devam eder. Emir reddedilirse
         pozisyon olduğu gibi kalır (bir sonraki mumda tekrar denenir).
         """
-        position = self.state.get("position")
+        position = self._position_by_coin(coin)
         if not position:
             return False
         fraction = max(0.0, min(float(fraction or 0.0), 1.0))
@@ -1914,7 +2631,7 @@ class TradingEngine:
         remaining = qty_total - sold
         # Kalan kısım minimum işlem tutarının altındaysa tamamen kapat.
         if sold <= 0 or remaining * price < min_notional:
-            return self._close_position(price, reason)
+            return self._close_position(price, reason, coin=coin)
         if self.mode == "live":
             # Koruyucu OCO/stop miktarı kilitler; kısmi satıştan önce iptal edilir.
             had_protective = bool(position.get("protective_stop"))
@@ -1927,8 +2644,8 @@ class TradingEngine:
                 if free is not None and float(free) <= 0:
                     # Borsada miktar kalmamış (elle satış / koruyucu stop):
                     # pozisyon senkronu kapatır, kısmi satış denemesi sürmez.
-                    self._sync_live_position()
-                    done = self.state.get("position") is None
+                    self._sync_live_position(coin)
+                    done = self._position_by_coin(coin) is None
                     if not done and rearm_stop:
                         self._sync_protective(coin, qty_total, rearm_stop, rearm_target)
                     return done
@@ -2032,11 +2749,13 @@ class TradingEngine:
     # ------------------------------------------------------------------
     # Pozisyon yönetimi
     # ------------------------------------------------------------------
-    def _manage_position(self) -> None:
+    def _manage_position(self, coin: Optional[str] = None) -> None:
         from app import risk as risk_rules
 
-        position = self.state["position"]
-        coin = position["coin"]
+        position = self._position_by_coin(coin)
+        if not position:
+            return
+        coin = str(position["coin"])
         data = self._data(coin)
         close = data["close"]
         high = data["high"]
@@ -2182,11 +2901,18 @@ class TradingEngine:
             self._log(self.bot_id, f"Koruyucu stop güncellenemedi {coin}: {exc}", "warning")
 
         if exit_reason:
-            self._request_exit(exit_reason, exit_price if exit_price is not None else price)
+            self._request_exit(
+                exit_reason,
+                exit_price if exit_price is not None else price,
+                coin=coin,
+            )
             self._process_pending_exit()
         elif partial_price is not None:
             self._partial_close(
-                partial_price, "take-profit-partial", risk_rules.partial_fraction(self.risk)
+                partial_price,
+                "take-profit-partial",
+                risk_rules.partial_fraction(self.risk),
+                coin=coin,
             )
         else:
             pnl = (price / float(position["entry_price"]) - 1) * 100
@@ -2228,12 +2954,13 @@ class TradingEngine:
         )
         # pnl snapshot (yaklaşık her sinyalde)
         try:
-            position = self.state.get("position")
-            if position and position.get("coin") == coin:
-                mark = float(price or position["entry_price"])
-                total = float(self.state["cash"]) + float(position["quantity"]) * mark
-            else:
-                total = float(self.state["cash"])
+            position = self._position_by_coin(coin)
+            total = float(self.state.get("cash") or 0.0) + self._open_value()
+            if position and price:
+                # Bu coinin son fiyatı henüz yazılmadıysa güncel fiyatı kullan.
+                total += float(position.get("quantity") or 0) * (
+                    float(price) - float(position.get("last_price") or position.get("entry_price") or 0)
+                )
             db.execute(
                 "INSERT INTO pnl_snapshots(bot_id,total_value,cash,pnl,created_at) VALUES(?,?,?,?,?)",
                 (

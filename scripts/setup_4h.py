@@ -69,12 +69,21 @@ def _builtin_label(name: str) -> str:
     return name
 
 
-def _resolve_coins() -> tuple[list[str], dict | None]:
-    """`Trend 4h` listesini bulur; yoksa ölçülen sabit listeye düşer."""
+def _resolve_coins(wide: bool = False) -> tuple[list[str], dict | None]:
+    """Coin listesini bulur; yoksa ölçülen sabit listeye düşer.
+
+    ``wide=True`` ise `Trend 4h Geniş` (likidite taraması) tercih edilir.
+    """
+    wanted = "Trend 4h Geniş" if wide else COIN_LIST_NAME
     for item in coin_lists.list_lists():
-        if item["name"] == COIN_LIST_NAME and not item.get("builtin"):
+        if item["name"] == wanted and not item.get("builtin"):
             meta = {"id": item["id"], "name": item["name"], "count": item["count"]}
             return list(item["coins"]), meta
+    if wide:
+        for item in coin_lists.list_lists():
+            if item["name"] == COIN_LIST_NAME and not item.get("builtin"):
+                meta = {"id": item["id"], "name": item["name"], "count": item["count"]}
+                return list(item["coins"]), meta
     return list(DEFAULT_COINS), None
 
 
@@ -84,14 +93,15 @@ def _bot_config(
     risk: dict,
     coin_meta: dict | None,
     filters: dict | None = None,
+    strategy: str = "TrendRider",
 ) -> dict:
     config = {
         "period": "4h",
         "strategies": [
             {
                 "type": "builtin",
-                "name": "TrendRider",
-                "label": _builtin_label("TrendRider"),
+                "name": strategy,
+                "label": _builtin_label(strategy),
             }
         ],
         "coins": coins,
@@ -120,13 +130,24 @@ def _check_live_gate() -> str | None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--apply", action="store_true", help="Botları veritabanına yaz")
+    mode_group = ap.add_mutually_exclusive_group()
+    mode_group.add_argument("--portfolio", action="store_true", default=True,
+                            help="Tek bot, dinamik dağıtım (varsayılan)")
+    mode_group.add_argument("--separate", dest="portfolio", action="store_false",
+                            help="Her coin için ayrı bot (sermayenin 1/N'i)")
     ap.add_argument("--single", action="store_true",
-                    help="8 bot yerine tek bot (8 coin, tek pozisyon!)")
+                    help="Tek bot, çok coin ama tek pozisyon (eski davranış)")
+    ap.add_argument("--wide", action="store_true",
+                    help="`Trend 4h Geniş` listesini kullan (daha çok coin)")
+    ap.add_argument("--max-positions", type=int, default=6,
+                    help="Aynı anda açık pozisyon sayısı (portföy)")
+    ap.add_argument("--allocation", type=float, default=16.0,
+                    help="İşlem başına özkaynak yüzdesi (portföy)")
     ap.add_argument("--mode", choices=("paper", "live"), default="paper")
     ap.add_argument("--risk", type=float, default=None,
-                    help="İşlem başına risk yüzdesi (8 bot: 4, tek bot: 2.5)")
+                    help="İşlem başına risk yüzdesi (portföy/8 bot: 4, tek bot: 2.5)")
     ap.add_argument("--cash", type=float, default=1000.0,
-                    help="Toplam sermaye; botlara eşit bölünür")
+                    help="Toplam sermaye")
     ap.add_argument("--daily-loss", type=float, default=None,
                     help="Günlük zarar limiti yüzdesi (canlı: 3, paper: 0)")
     ap.add_argument("--btc-regime", dest="btc_regime", action="store_true",
@@ -134,6 +155,8 @@ def main() -> int:
                     help="BTC > EMA200 değilken yeni alım açma (varsayılan: açık)")
     ap.add_argument("--no-btc-regime", dest="btc_regime", action="store_false",
                     help="BTC rejim filtresini kapat")
+    ap.add_argument("--aggressive", action="store_true",
+                    help="TrendRiderLoose: coin rejim filtresi kapalı (işlem +%%31)")
     ap.add_argument("--prefix", default="Trend 4h", help="Bot adı öneki")
     args = ap.parse_args()
 
@@ -142,10 +165,13 @@ def main() -> int:
         print("Hata: --cash pozitif olmalı", file=sys.stderr)
         return 2
 
-    coins, coin_meta = _resolve_coins()
+    coins, coin_meta = _resolve_coins(wide=args.wide)
     if not coins:
         print("Hata: coin listesi boş", file=sys.stderr)
         return 2
+    # `--single` portföy dağıtımını kapatır (tek pozisyon).
+    portfolio = bool(args.portfolio) and not args.single
+    strategy_name = "TrendRiderLoose" if args.aggressive else "TrendRider"
 
     default_risk = 2.5 if args.single else 4.0
     risk_pct = default_risk if args.risk is None else float(args.risk)
@@ -160,6 +186,24 @@ def main() -> int:
         3.0 if args.mode == "live" else 0.0
     )
     risk_block = {**BASE_RISK, "risk_per_trade_pct": risk_pct}
+    if portfolio:
+        max_positions = max(1, min(int(args.max_positions), len(coins)))
+        risk_block.update(
+            {
+                "max_positions": max_positions,
+                "allocation_pct": max(2.0, min(float(args.allocation), 100.0)),
+                "max_exposure_pct": 100.0,
+                "reserve_pct": 0.0,
+                "min_conviction": 0.45,
+                "conviction_sizing": True,
+                "conviction_min_mult": 0.85,
+                "conviction_max_mult": 1.15,
+                "vol_targeting": True,
+                "target_atr_pct": 2.5,
+                "correlation_guard": True,
+                "max_correlation": 0.85,
+            }
+        )
     if daily_loss > 0:
         risk_block["daily_loss_limit_pct"] = daily_loss
     risk, warnings = normalize_risk(risk_block, "4h")
@@ -168,7 +212,7 @@ def main() -> int:
 
     # Motorun stratejiyi gerçekten kurabildiğini doğrula.
     try:
-        build_evaluator({"type": "builtin", "name": "TrendRider"})
+        build_evaluator({"type": "builtin", "name": strategy_name})
     except Exception as exc:  # noqa: BLE001
         print(f"Hata: TrendRider yüklenemedi: {exc}", file=sys.stderr)
         return 2
@@ -179,20 +223,34 @@ def main() -> int:
             print(f"Hata: {problem}", file=sys.stderr)
             return 2
 
-    groups = [([coin], f"{args.prefix} · {coin}") for coin in coins] \
-        if not args.single else [(coins, f"{args.prefix} · tek bot")]
+    if portfolio:
+        groups = [(coins, f"{args.prefix} · portföy"
+                   + (" (agresif)" if args.aggressive else ""))]
+    elif args.single:
+        groups = [(coins, f"{args.prefix} · tek bot")]
+    else:
+        groups = [([coin], f"{args.prefix} · {coin}") for coin in coins]
     per_bot = args.cash / len(groups)
     filters = {"btc_regime": True} if args.btc_regime else {}
 
+    list_name = "Trend 4h Geniş" if args.wide else COIN_LIST_NAME
     print(f"Periyot      : 4h")
-    print(f"Strateji     : TrendRider (40 mum kırılım + EMA50>EMA200 + ADX>18)")
-    print(f"Coin listesi : {COIN_LIST_NAME} ({len(coins)} coin)"
+    print(f"Strateji     : {strategy_name}"
+          + (" (coin rejim filtresi kapalı, işlem +%31)"
+             if args.aggressive else
+             " (40 mum kırılım + EMA50>EMA200 + ADX>18)"))
+    print(f"Coin listesi : {list_name} ({len(coins)} coin)"
           + ("" if coin_meta else "  [liste yok, sabit liste kullanılıyor]"))
     print(f"Mod          : {args.mode}")
-    print(f"Bot sayısı   : {len(groups)}")
+    print(f"Bot sayısı   : {len(groups)}"
+          + ("  (dinamik dağıtım)" if portfolio else "  (sabit dilim)"))
     print(f"Sermaye      : {args.cash:g} → bot başına {per_bot:g}")
     print(f"İşlem riski  : %{risk.get('risk_per_trade_pct', 0):g} "
           f"(bot sermayesinin; tek işlem planlı zararı ≈ {per_bot * risk_pct / 100:g})")
+    if portfolio:
+        print(f"Dağıtım      : {risk.get('max_positions')} pozisyon × "
+              f"özkaynak %{risk.get('allocation_pct'):g} · inanç eşiği "
+              f"%{risk.get('min_conviction', 0):g}")
     print(f"Günlük limit : " + (f"%{daily_loss:g} (yeni giriş durur)" if daily_loss > 0 else "kapalı"))
     print(f"BTC rejimi   : " + ("açık (BTC > EMA200)" if args.btc_regime else "kapalı"))
     print(f"Risk bloğu   : {json.dumps(risk, ensure_ascii=False)}")
@@ -213,7 +271,10 @@ def main() -> int:
         bot_id = f"bot_{uuid.uuid4().hex[:10]}"
         now = db.utcnow()
         config = _bot_config(
-            group, per_bot, risk, coin_meta if args.single else None, filters
+            group, per_bot, risk,
+            coin_meta if (args.single or portfolio) else None,
+            filters,
+            strategy=strategy_name,
         )
         db.execute(
             "INSERT INTO bots(id,name,type,mode,period,config_json,status,"
