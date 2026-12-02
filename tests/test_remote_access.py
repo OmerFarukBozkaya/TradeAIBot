@@ -122,6 +122,43 @@ def test_tunnel_request_from_docker_ip_is_not_lan(gate):
     assert ra.check(req)[0] is False
 
 
+def test_spoofed_xff_from_public_ip_cannot_bypass(gate):
+    """Doğrudan dış IP'den gelen biri X-Forwarded-For uydurup LAN sayılamaz."""
+    req = FakeRequest(
+        headers={"host": HOST, "x-forwarded-for": "192.168.1.10"},
+        client_ip="203.0.113.9",
+    )
+    assert ra.is_lan_request(req) is False
+    assert ra.check(req)[0] is False
+
+
+def test_spoofed_cf_header_from_public_ip_cannot_bypass(gate):
+    """Sahte CF başlıkları da doğrudan genel IP bağlantısını LAN yapamaz."""
+    req = FakeRequest(
+        headers={
+            "host": HOST,
+            "cf-connecting-ip": "192.168.1.10",
+            "cf-ray": "sahte",
+            "x-forwarded-for": "192.168.1.10",
+        },
+        client_ip="203.0.113.9",
+    )
+    assert ra.is_lan_request(req) is False
+    # Gerçek IP korunur; sahte başlık deneme sınırını da atlatamaz.
+    assert ra.client_ip(req) == "203.0.113.9"
+    assert ra.check(req)[0] is False
+
+
+def test_trusted_proxy_headers_are_honored(gate):
+    """cloudflared docker ağından geliyorsa CF başlığı gerçek istemciyi verir."""
+    req = FakeRequest(
+        headers={"host": HOST, "cf-connecting-ip": "198.51.100.4", "cf-ray": "8f"},
+        client_ip="172.18.0.5",
+    )
+    assert ra.client_ip(req) == "198.51.100.4"
+    assert ra.is_lan_request(req) is False
+
+
 def test_public_ip_direct_request_denied(gate):
     req = FakeRequest(headers={"host": HOST}, client_ip="203.0.113.9")
     assert ra.check(req)[0] is False

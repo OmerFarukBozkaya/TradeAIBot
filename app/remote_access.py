@@ -66,8 +66,33 @@ def _ip_text(value: Any) -> str:
         return ""
 
 
+def peer_ip(request) -> str:
+    """TCP bağlantısının gerçek karşı tarafı (başlıklardan etkilenmez)."""
+    client = getattr(request, "client", None)
+    return _ip_text(getattr(client, "host", "")) if client else ""
+
+
+def _peer_is_trusted_proxy(request) -> bool:
+    """İstek güvenilen bir proxy'den mi geliyor?
+
+    Yalnızca loopback/özel ağdan gelen bağlantılar (cloudflared konteyneri,
+    host-network tüneli, yerel nginx) yönlendirme başlıklarına güvenilir.
+    Doğrudan genel IP'den gelen biri ``X-Forwarded-For`` / ``CF-Connecting-IP``
+    uydurarak kapıyı atlayamamalı.
+    """
+    return is_private_ip(peer_ip(request))
+
+
 def client_ip(request) -> str:
-    """Gerçek istemci IP'si (Cloudflare/Tunnel başlıkları dahil)."""
+    """Gerçek istemci IP'si.
+
+    Yönlendirme başlıkları **yalnızca** bağlantı güvenilen bir proxy'den
+    geliyorsa dikkate alınır; aksi halde başlık sahtelemesi ile hem kapı hem
+    de giriş denemesi sınırı atlatılabilirdi.
+    """
+    peer = peer_ip(request)
+    if not _peer_is_trusted_proxy(request):
+        return peer
     headers = getattr(request, "headers", {}) or {}
     # Cloudflare edge gerçek istemciyi burada verir; sahtelenemez (edge yazar).
     candidate = _ip_text(headers.get("cf-connecting-ip"))
@@ -79,8 +104,7 @@ def client_ip(request) -> str:
             candidate = _ip_text(part)
             if candidate:
                 return candidate
-    client = getattr(request, "client", None)
-    return _ip_text(getattr(client, "host", "")) if client else ""
+    return peer
 
 
 # Yerel ağ tanımı: yalnızca gerçek özel/loopback/link-local blokları.
@@ -126,10 +150,18 @@ def via_cloudflare(request) -> bool:
 
 
 def is_lan_request(request) -> bool:
-    """Yerel ağdan doğrudan (Cloudflare'e uğramadan) gelen istek mi?"""
+    """Yerel ağdan doğrudan (Cloudflare'e uğramadan) gelen istek mi?
+
+    LAN kararı için **TCP karşı tarafı** kullanılır; ``X-Forwarded-For`` gibi
+    istemcinin yazabildiği başlıklar burada kullanılmaz. Aksi halde dışarıdan
+    bağlanan biri ``X-Forwarded-For: 192.168.1.1`` göndererek kapıyı atlardı.
+    """
+    if not is_private_ip(peer_ip(request)):
+        return False
+    # Tünel isteği docker/loopback'ten gelir ama gerçek istemci dışarıdadır.
     if via_cloudflare(request):
         return False
-    return is_private_ip(client_ip(request))
+    return True
 
 
 # --- Yapılandırma ---------------------------------------------------------
