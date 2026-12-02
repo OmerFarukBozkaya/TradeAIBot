@@ -167,6 +167,29 @@ function fmtTime(value, opts = {}) {
   return `${day} ${time}`;
 }
 
+/** Panelde gösterilen tarih: gün.ay.yıl saat:dakika, Türkiye saati (UTC+3). */
+function fmtDateT3(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  let date = null;
+  if (typeof value === "number" || /^\d+$/.test(String(value))) {
+    let n = Number(value);
+    if (n > 1e11) n = n;
+    else if (n > 1e9) n = n * 1000;
+    else return String(value);
+    date = new Date(n);
+  } else {
+    date = new Date(String(value).replace(" ", "T"));
+  }
+  if (!date || Number.isNaN(date.getTime())) return String(value);
+  const day = date.toLocaleDateString("tr-TR", {
+    timeZone: "Europe/Istanbul", day: "2-digit", month: "2-digit", year: "numeric",
+  });
+  const time = date.toLocaleTimeString("tr-TR", {
+    timeZone: "Europe/Istanbul", hour: "2-digit", minute: "2-digit",
+  });
+  return `${day} ${time}`;
+}
+
 /** Dashboard ve tablolarda kullanılan kısa ISO biçimi (yerel saate çevirir). */
 function fmtIso(value) {
   return value ? fmtTime(value) : "—";
@@ -845,7 +868,7 @@ function chartEmpty(height, message = "Veri bekleniyor") {
 }
 
 /* ---------------- Etkileşimli fiyat grafiği (zoom / kaydırma) ---------------- */
-const TC = { drag: null };
+const TC = { drag: null, vdrag: null };
 
 function tcData() {
   return window.__btData || null;
@@ -902,12 +925,17 @@ function tcRedraw() {
   const height = Number(d.height) || 380;
   renderTradeChart(wrap, vis.length >= 2 ? vis : d.price, ms, {
     height, lo: d.lo, hi: d.hi,
-    extraPrices: (d.markers || []).map((m) => Number(m.price)),
+    // Yalnızca görünür işlemlerin fiyatları ölçeğe katılır. Aksi halde uzak
+    // tarihteki bir işlem tüm dikey aralığı sabitleyip yakınlaşmayı düz
+    // gösteriyordu.
+    extraPrices: ms.map((m) => Number(m.price)),
     entryPrice: d.entryPrice,
     exitPrice: d.exitPrice,
     refs: d.refs || [],
     hover: true,
     width: d.chartWidth,
+    yZoom: d.yZoom,
+    yCenter: d.yCenter,
   });
   const svg = wrap.querySelector("svg.trade-chart");
   if (svg && svg.dataset.chartId) {
@@ -917,7 +945,7 @@ function tcRedraw() {
   const info = document.getElementById("tc-info");
   if (info) {
     const trades = new Set(ms.map((m) => m.no)).size;
-    info.textContent = `${trades} işlem görünür · ${vis.length} mum · tekerlekle yakınlaş, sürükleyerek kaydır`;
+    info.textContent = `${trades} işlem görünür · ${vis.length} mum · tekerlekle yakınlaş, sürükle kaydır, sağ eksende dikey ölçek`;
   }
 }
 window.tcRedraw = tcRedraw;
@@ -934,6 +962,7 @@ window.tcZoom = (factor, anchorIdx) => {
   const v = tcClampView(anchor - newSpan * frac, anchor - newSpan * frac + newSpan);
   d.lo = v.lo;
   d.hi = v.hi;
+  d.yCenter = null;
   tcRedraw();
 };
 
@@ -942,6 +971,8 @@ window.tcReset = () => {
   if (!d) return;
   d.lo = d.fullLo;
   d.hi = d.fullHi;
+  d.yZoom = 1;
+  d.yCenter = null;
   tcRedraw();
 };
 
@@ -956,6 +987,16 @@ window.tcWheel = (ev) => {
   if (!local) return false;
   const plotW = Math.max(1, geom.w - geom.pad.left - geom.pad.right);
   const frac = Math.min(1, Math.max(0, (local.x - geom.pad.left) / plotW));
+  const inAxis = local.x > geom.w - geom.pad.right - 3;
+
+  // Sağdaki fiyat ekseni üzerinde tekerlek: dikey ölçeği büyüt/küçült
+  // (TradingView'da eksen üzerinde sürükleme/tekerlek gibi).
+  if (inAxis) {
+    const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? 400 : 1;
+    const factor = Math.exp(-ev.deltaY * unit * 0.0018);
+    tcScaleY(factor, local.y, geom);
+    return false;
+  }
 
   // Yatay tekerlek veya Shift+tekerlek: sağa/sola kaydır (TradingView gibi).
   const horizontal = ev.shiftKey || Math.abs(ev.deltaX) > Math.abs(ev.deltaY);
@@ -967,6 +1008,7 @@ window.tcWheel = (ev) => {
     const v = tcClampView(d.lo + shift, d.hi + shift);
     d.lo = v.lo;
     d.hi = v.hi;
+    d.yCenter = null;
     tcRedraw();
     return false;
   }
@@ -977,6 +1019,28 @@ window.tcWheel = (ev) => {
   window.tcZoom(Math.min(1.7, Math.max(1 / 1.7, factor)), d.lo + (d.hi - d.lo) * frac);
   return false;
 };
+
+/** Dikey ölçeği `factor` kadar büyütür/küçültür ve `localY` noktasındaki
+ * fiyatı sabit tutar (imlecin altındaki seviye kaymaz). */
+function tcScaleY(factor, localY, geom) {
+  const d = tcData();
+  if (!d || !geom) return;
+  const baseSpan = Math.max(1e-12, Number(geom.baseSpan) || Number(geom.vspan) || 1);
+  const plotH = Math.max(1, geom.h - geom.pad.top - geom.pad.bottom);
+  const fracFromBottom = Math.min(1, Math.max(0, (geom.h - geom.pad.bottom - localY) / plotH));
+  // İmlecin altındaki fiyat, mevcut (gerekirse zaten yakınlaştırılmış) ölçekten
+  // okunur; yeni aralık bu fiyatın etrafında kurulur.
+  const anchorPrice = Number(geom.min) + fracFromBottom * Number(geom.vspan);
+  const current = Number(d.yZoom) || 1;
+  const next = Math.min(60, Math.max(0.35, current * factor));
+  if (Math.abs(next - current) < 1e-6) return;
+  const newSpan = baseSpan / next;
+  const newMin = anchorPrice - fracFromBottom * newSpan;
+  d.yZoom = next;
+  d.yCenter = newMin + newSpan / 2;
+  tcRedraw();
+}
+window.tcScaleY = tcScaleY;
 
 /** Sürükleme: piksel tabanlı, yeniden çizimden etkilenmeyen (TradingView benzeri).
  *
@@ -999,6 +1063,27 @@ window.tcDown = (ev) => {
   // viewBox birimi → CSS pikseli. Grafik kutuyu tam doldurduğu için oran
   // rect.width / geom.w olur; sürükleme süresince genişlik değişmez.
   const plotPx = Math.max(1, (rect.width || geom.w) * (plotUnits / geom.w));
+  const local = _svgPoint(svg, ev.clientX, ev.clientY);
+  // Sağdaki fiyat ekseni: dikey ölçek sürükleme modu.
+  if (local && local.x > geom.w - geom.pad.right - 3) {
+    const plotH = Math.max(1, geom.h - geom.pad.top - geom.pad.bottom);
+    const fracFromBottom = Math.min(1, Math.max(0, (geom.h - geom.pad.bottom - local.y) / plotH));
+    const baseSpan = Math.max(1e-12, Number(geom.baseSpan) || Number(geom.vspan) || 1);
+    TC.vdrag = {
+      startY: ev.clientY,
+      zoom0: Number(d.yZoom) || 1,
+      baseSpan,
+      anchorPrice: Number(geom.min) + fracFromBottom * Number(geom.vspan),
+      frac: fracFromBottom,
+      moved: false,
+    };
+    document.body && document.body.classList.add("tc-panning");
+    try {
+      if (ev.pointerId != null && svg.setPointerCapture) svg.setPointerCapture(ev.pointerId);
+    } catch (e) { /* yakalama desteklenmiyorsa belge dinleyicileri yeterli */ }
+    if (ev.preventDefault) ev.preventDefault();
+    return;
+  }
   TC.drag = {
     startX: ev.clientX,
     startY: ev.clientY,
@@ -1021,8 +1106,9 @@ window.tcDown = (ev) => {
 let _tcDragRaf = 0;
 
 function _tcEndDrag() {
-  const active = !!TC.drag;
+  const active = !!TC.drag || !!TC.vdrag;
   TC.drag = null;
+  TC.vdrag = null;
   if (_tcDragRaf) {
     cancelAnimationFrame(_tcDragRaf);
     _tcDragRaf = 0;
@@ -1032,6 +1118,25 @@ function _tcEndDrag() {
 }
 
 document.addEventListener("pointermove", (ev) => {
+  const v = TC.vdrag;
+  if (v) {
+    const d = tcData();
+    if (!d) return;
+    const dy = ev.clientY - v.startY;
+    if (Math.abs(dy) > 1) v.moved = true;
+    // Yukarı sürükle = yakınlaş, aşağı sürükle = uzaklaş.
+    const next = Math.min(60, Math.max(0.35, v.zoom0 * Math.exp(-dy / 180)));
+    const newSpan = v.baseSpan / next;
+    const newMin = v.anchorPrice - v.frac * newSpan;
+    d.yZoom = next;
+    d.yCenter = newMin + newSpan / 2;
+    if (_tcDragRaf) return;
+    _tcDragRaf = requestAnimationFrame(() => {
+      _tcDragRaf = 0;
+      if (TC.vdrag) tcRedraw();
+    });
+    return;
+  }
   const g = TC.drag;
   if (!g) return;
   const d = tcData();
@@ -1047,6 +1152,7 @@ document.addEventListener("pointermove", (ev) => {
   if (hi > d.fullHi) { hi = d.fullHi; lo = hi - span0; }
   d.lo = lo;
   d.hi = hi;
+  d.yCenter = null;
   // Kare başına tek çizim: sürükleme akıcı kalır, DOM boğulmaz.
   if (_tcDragRaf) return;
   _tcDragRaf = requestAnimationFrame(() => {
@@ -1154,7 +1260,7 @@ function _svgPoint(svg, clientX, clientY) {
 
 function _chartHoverMove(ev) {
   // Sürükleme sırasında imleç kutusu kapalı kalsın (kaydırmayı engellemesin).
-  if (TC.drag) return;
+  if (TC.drag || TC.vdrag) return;
   const svg = ev.target && ev.target.closest ? ev.target.closest("svg.trade-chart") : null;
   if (!svg) return;
   const geom = _chartGeom.get(svg.dataset.chartId);
@@ -1272,10 +1378,16 @@ function tradePriceChart(prices, markers, opts = {}) {
       band: String(r.band || ""),
     }))
     .filter((r) => Number.isFinite(r.v) && r.v > 0);
+  // Referans çizgileri yalnızca görünür fiyat bandına yakınsa ölçeğe katılır;
+  // çok uzaktaki bir seviye tüm grafiği düzleştirmemeli.
+  const candleMin = min;
+  const candleMax = max;
+  const refMargin = Math.max((candleMax - candleMin) * 0.6, Math.abs(candleMax) * 0.02 || 1e-9);
+  const nearRefs = refs.filter((r) => r.v >= candleMin - refMargin && r.v <= candleMax + refMargin);
   const extras = (opts.extraPrices || [])
     .concat(opts.entryPrice ? [opts.entryPrice] : [])
     .concat(opts.exitPrice ? [opts.exitPrice] : [])
-    .concat(refs.map((r) => r.v))
+    .concat(nearRefs.map((r) => r.v))
     .map(Number)
     .filter((v) => Number.isFinite(v) && v > 0);
   if (extras.length) {
@@ -1291,6 +1403,20 @@ function tradePriceChart(prices, markers, opts = {}) {
   const grip = rawSpan > 0 ? rawSpan * 0.08 : Math.max(Math.abs(max) * 0.005, 1e-9);
   min -= grip;
   max += grip;
+  // Otomatik (yakınlaştırılmamış) dikey aralık; dikey ölçekleme bunun
+  // üzerinden hesaplanır.
+  const baseMin = min;
+  const baseMax = max;
+  const baseSpan = Math.max(1e-12, baseMax - baseMin);
+  const yZoom = Math.min(60, Math.max(0.35, Number(opts.yZoom) || 1));
+  if (yZoom !== 1) {
+    const center = opts.yCenter != null && Number.isFinite(Number(opts.yCenter))
+      ? Number(opts.yCenter)
+      : (baseMin + baseMax) / 2;
+    const half = (baseSpan / yZoom) / 2;
+    min = center - half;
+    max = center + half;
+  }
   const vspan = max - min || 1;
   const x = (idx) => pad.left + ((idx - i0) / span) * (w - pad.left - pad.right);
   const y = (v) => h - pad.bottom - ((v - min) / vspan) * (h - pad.top - pad.bottom);
@@ -1449,6 +1575,7 @@ function tradePriceChart(prices, markers, opts = {}) {
   const chartId = `tc${++_chartSeq}`;
   _chartGeom.set(chartId, {
     w, h, pad, i0, i1, span, min, max, vspan, pts, x, y,
+    baseMin, baseMax, baseSpan,
     step, decimals,
   });
   // Yeniden çizilen/yenilenen grafiklerin eski geometrisi bellekte kalmasın;
@@ -1469,15 +1596,23 @@ function tradePriceChart(prices, markers, opts = {}) {
       onwheel="return window.tcWheel(event)"
       onpointerdown="window.tcDown(event)"
       ondblclick="window.tcReset()">
+    <defs>
+      <clipPath id="clip-${chartId}">
+        <rect x="${pad.left}" y="${pad.top}" width="${Math.max(1, w - pad.left - pad.right)}"
+          height="${Math.max(1, h - pad.top - pad.bottom)}"/>
+      </clipPath>
+    </defs>
     ${labels}
     ${xTicks}
-    ${useCandles ? candlesSvg : `<path d="${line}" fill="none" stroke="#3b82f6" stroke-width="1.5" stroke-linejoin="round"/>`}
+    <g clip-path="url(#clip-${chartId})">
+      ${useCandles ? candlesSvg : `<path d="${line}" fill="none" stroke="#3b82f6" stroke-width="1.5" stroke-linejoin="round"/>`}
+      ${tradeLines}
+      ${marks}
+    </g>
     ${refLines}
-    ${tradeLines}
-    ${marks}
     ${lastBadge}
     <text x="${pad.left}" y="12" fill="#7f90aa" font-size="10">
-      ${shownTrades} işlem · ${pts.length} mum · ${useCandles ? "mum" : "çizgi"} görünümü · tekerlek = yakınlaştır, sürükle = kaydır, çift tıkla = sıfırla
+      ${shownTrades} işlem · ${pts.length} mum · ${useCandles ? "mum" : "çizgi"} görünümü · tekerlek = yakınlaştır, sürükle = kaydır, sağ eksende sürükle = dikey ölçek, çift tıkla = sıfırla
     </text>
     <text x="${w - pad.right}" y="12" text-anchor="end" fill="#64748b" font-size="10">
       ${esc(shortDate(pts[0].t))} → ${esc(shortDate(pts[pts.length - 1].t))}
@@ -2674,6 +2809,7 @@ function openRecommendedBots() {
       <option value="1">%1 — güvenli (MC: %95 DD ~%24)</option>
       <option value="2">%2 — dengeli (MC: %95 DD ~%43)</option>
       <option value="4" selected>%4 — agresif (MC: %95 DD ~%69)</option>
+      <option value="5">%5 — ölçülmüş ayar (4h Seçkin/Yoğun, DD ~%37)</option>
       <option value="6">%6 — çok agresif</option>
     </select>`)}
     ${field("Mod", `<select id="rb-mode">
@@ -2718,7 +2854,17 @@ function openRecommendedBots() {
     const info = PERIOD_INFO[$("#rb-period").value] || PERIOD_INFO["4h"];
     $("#rb-pos").value = String(info.positions);
     $("#rb-alloc").value = String(info.alloc);
-    $("#rb-risk").value = String(info.risk);
+    const riskSel = $("#rb-risk");
+    // Listede olmayan bir değer (ör. %5) atanırsa tarayıcı boş değer üretir ve
+    // bot oluşturma "risk aralığı" hatası verirdi; en yakın seçeneğe yuvarla.
+    const wanted = String(info.risk);
+    if ([...riskSel.options].some((o) => o.value === wanted)) {
+      riskSel.value = wanted;
+    } else {
+      const values = [...riskSel.options].map((o) => Number(o.value)).filter((n) => Number.isFinite(n));
+      const closest = values.reduce((a, b) => (Math.abs(b - info.risk) < Math.abs(a - info.risk) ? b : a), values[0]);
+      riskSel.value = String(closest);
+    }
     const note = $("#rb-period-note");
     const negative = /UYARI/.test(info.note);
     if (!note) return;
@@ -2877,13 +3023,17 @@ async function renderBots(root) {
   const seriesMap = {};
   (stats.by_bot || []).forEach((b) => { if (b.bot_id) seriesMap[b.bot_id] = b.series; });
   const liveCount = bots.filter((b) => b.mode === "live").length;
+  const runningCount = bots.filter((b) => b.status === "running").length;
+  const posCount = bots.filter((b) => b.state && b.state.position).length;
+  const filters = state.botFilters || (state.botFilters = { q: "", status: "all", sort: "default" });
   root.innerHTML = `
     <div class="row between page-head">
       <div>
         <p class="muted">Botlar varsayılan olarak test modunda çalışır. Canlıya geçmek için üst çubuktaki anahtarı aç, sonra botun modunu değiştir.</p>
         <div class="row small">
           <span class="tag ${state.liveUnlocked ? "amber" : "gray"}">Canlı işlem ${state.liveUnlocked ? "açık" : "kapalı"}</span>
-          <span class="tag gray">${liveCount} canlı bot</span>
+          <span class="tag ${liveCount ? "red" : "gray"}">${liveCount} canlı bot</span>
+          <span class="tag gray">${runningCount}/${bots.length} çalışıyor</span>
         </div>
       </div>
       <div class="row">
@@ -2892,7 +3042,34 @@ async function renderBots(root) {
         <button class="primary" id="recommended-bots">Önerilen Botlar</button>
       </div>
     </div>
-    <div class="stack mt" id="bot-list"></div>`;
+    ${bots.length ? `
+    <div class="card toolbar mt">
+      <div class="row between toolbar-row">
+        <label class="search-field">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2a8 8 0 1 0 4.9 14.3l5 5 1.4-1.4-5-5A8 8 0 0 0 10 2Zm0 2a6 6 0 1 1 0 12 6 6 0 0 1 0-12Z"/></svg>
+          <input id="bot-search" type="search" placeholder="Bot, coin veya strateji ara…" value="${esc(filters.q)}">
+        </label>
+        <div class="row toolbar-tools">
+          <div class="seg" id="bot-status-filter">
+            <button class="chip ${filters.status === "all" ? "active" : ""}" data-bot-filter="all">Tümü <b>${bots.length}</b></button>
+            <button class="chip ${filters.status === "running" ? "active" : ""}" data-bot-filter="running">Çalışan <b>${runningCount}</b></button>
+            <button class="chip ${filters.status === "stopped" ? "active" : ""}" data-bot-filter="stopped">Durmuş <b>${bots.length - runningCount}</b></button>
+            <button class="chip ${filters.status === "position" ? "active" : ""}" data-bot-filter="position">Pozisyon <b>${posCount}</b></button>
+          </div>
+          <select id="bot-sort" class="toolbar-select" title="Sıralama">
+            <option value="default"${filters.sort === "default" ? " selected" : ""}>Varsayılan sıra</option>
+            <option value="pnl"${filters.sort === "pnl" ? " selected" : ""}>K/Z (yüksek → düşük)</option>
+            <option value="pnl-asc"${filters.sort === "pnl-asc" ? " selected" : ""}>K/Z (düşük → yüksek)</option>
+            <option value="name"${filters.sort === "name" ? " selected" : ""}>İsim (A → Z)</option>
+          </select>
+        </div>
+      </div>
+    </div>` : ""}
+    <div class="stack mt" id="bot-list"></div>
+    <div class="card empty-state hidden" id="bot-no-match">
+      <strong>Eşleşen bot yok</strong>
+      <p class="muted">Aramayı temizle veya farklı bir filtre seç.</p>
+    </div>`;
   $("#new-bot").addEventListener("click", () => openBotForm());
   $("#quick-bot").addEventListener("click", quickBot);
   $("#recommended-bots").addEventListener("click", openRecommendedBots);
@@ -2909,6 +3086,46 @@ async function renderBots(root) {
   $$("[data-action]", list).forEach((btn) => {
     btn.addEventListener("click", () => botAction(btn.dataset.action, btn.dataset.id, btn.dataset.mode));
   });
+
+  const applyBotFilters = () => {
+    const q = filters.q.trim().toLowerCase();
+    const cards = $$(".bot-card", list);
+    let shown = 0;
+    cards.forEach((card) => {
+      const matchQuery = !q || (card.dataset.search || "").includes(q);
+      const matchStatus = filters.status === "all"
+        || (filters.status === "running" && card.dataset.status === "running")
+        || (filters.status === "stopped" && card.dataset.status !== "running")
+        || (filters.status === "position" && card.dataset.pos === "1");
+      const show = matchQuery && matchStatus;
+      card.classList.toggle("hidden", !show);
+      if (show) shown += 1;
+    });
+    $("#bot-no-match").classList.toggle("hidden", shown > 0);
+    if (filters.sort !== "default") {
+      const sorted = cards.slice().sort((a, b) => {
+        if (filters.sort === "name") return (a.dataset.name || "").localeCompare(b.dataset.name || "", "tr");
+        const diff = Number(b.dataset.pnl || 0) - Number(a.dataset.pnl || 0);
+        return filters.sort === "pnl-asc" ? -diff : diff;
+      });
+      sorted.forEach((card) => list.appendChild(card));
+    }
+  };
+  $$("#bot-status-filter [data-bot-filter]").forEach((btn) => btn.addEventListener("click", () => {
+    filters.status = btn.dataset.botFilter;
+    $$("#bot-status-filter [data-bot-filter]").forEach((x) => x.classList.toggle("active", x === btn));
+    applyBotFilters();
+  }));
+  const search = $("#bot-search");
+  if (search) {
+    search.addEventListener("input", () => { filters.q = search.value; applyBotFilters(); });
+    search.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") { search.value = ""; filters.q = ""; applyBotFilters(); }
+    });
+  }
+  const sort = $("#bot-sort");
+  if (sort) sort.addEventListener("change", () => { filters.sort = sort.value; applyBotFilters(); });
+  applyBotFilters();
   scheduleBotsRefresh();
 }
 
@@ -3014,7 +3231,12 @@ function botCard(bot, seriesMap = {}) {
   const st = bot.state || {};
   const totalPnl = botTotalPnl(bot);
   const chartColor = Number(totalPnl) > 0 ? "#34d399" : Number(totalPnl) < 0 ? "#fb7185" : undefined;
-  return `<div class="card bot-card ${running ? "is-running" : ""} ${live ? "is-live" : ""}">
+  const search = [bot.name, bot.period, coins, specs, cfg.coin_list && cfg.coin_list.name]
+    .filter(Boolean).join(" ").toLowerCase();
+  return `<div class="card bot-card ${running ? "is-running" : ""} ${live ? "is-live" : ""}"
+    data-bot-id="${esc(bot.id)}" data-status="${running ? "running" : "stopped"}"
+    data-mode="${live ? "live" : "paper"}" data-pos="${pos ? "1" : "0"}"
+    data-pnl="${Number(totalPnl) || 0}" data-name="${esc(bot.name)}" data-search="${esc(search)}">
     <div class="row between">
       <div class="row" style="gap:12px;align-items:flex-start">
         <span class="status-dot big ${running ? "on" : ""}"></span>
@@ -3074,10 +3296,6 @@ function botCard(bot, seriesMap = {}) {
         }</div>
       </div>
     </div>
-    <p class="pnl-note">
-      <b>Bot toplam</b> komisyon dahil net (gerçek para). <b>Pozisyon</b> güncel fiyat − alış fiyatı
-      (komisyon hariç); satarken komisyon düşülür.
-    </p>
     ${pos ? `
     <div class="position-strip mt">
       <span class="tag amber">${esc(pos.coin)}</span>
@@ -3105,12 +3323,19 @@ function botCard(bot, seriesMap = {}) {
     </div>
     ${positionsHtml(bot)}` : '<div class="mt muted small">Açık pozisyon yok.</div>'}
     ${bot.state && bot.state.last_error ? `<div class="error mt">${esc(String(bot.state.last_error).split("\n").slice(-3).join("\n"))}</div>` : ""}
-    <div class="muted small mt" title="Canlı motor, backtest ile aynı risk kurallarını uygular">
-      Risk: ${esc(riskSummary(cfg.risk) || "yok (yalnızca sinyalle kapanır)")}
-    </div>
-    ${(cfg.risk_warnings || []).length ? `<div class="mt small" style="color:var(--amber, #fbbf24)">
-      <b>Stop güvenliği:</b> ${esc((cfg.risk_warnings || []).join(" · "))}
-    </div>` : ""}
+    <details class="bot-details mt">
+      <summary>Risk ve stop detayları</summary>
+      <div class="muted small" title="Canlı motor, backtest ile aynı risk kurallarını uygular">
+        Risk: ${esc(riskSummary(cfg.risk) || "yok (yalnızca sinyalle kapanır)")}
+      </div>
+      ${(cfg.risk_warnings || []).length ? `<div class="mt small" style="color:var(--amber, #fbbf24)">
+        <b>Stop güvenliği:</b> ${esc((cfg.risk_warnings || []).join(" · "))}
+      </div>` : ""}
+      <p class="pnl-note">
+        <b>Bot toplam</b> komisyon dahil net (gerçek para). <b>Pozisyon</b> güncel fiyat − alış fiyatı
+        (komisyon hariç); satarken komisyon düşülür.
+      </p>
+    </details>
     ${exitReasonsHtml(st.exit_reasons)}
     ${pendingExitHtml(st.pending_exit)}
     <div class="row mt">
@@ -3426,23 +3651,42 @@ async function openBotForm(existing = null, options = {}) {
   let lists = [];
   try { lists = await api("/coin-lists"); } catch (e) { lists = []; }
   const presetCoins = options.coins ? options.coins.slice() : null;
+  // Strateji kartından gelindiyse: tanımdaki önerilen periyot, coin listesi
+  // ve risk bloğu formu önceden doldurur (ölçülmüş ayarla başlamak için).
+  const picked = !existing && Array.isArray(options.strategies)
+    && options.strategies.length === 1 ? options.strategies[0] : null;
+  const pickedCustom = picked && picked.startsWith("custom:")
+    ? (state.custom || []).find((s) => "custom:" + s.id === picked) : null;
+  const pickedDef = (pickedCustom && pickedCustom.definition) || {};
+  const suggestedList = pickedDef.suggested_coin_list
+    ? lists.find((l) => l.name === pickedDef.suggested_coin_list) || null
+    : null;
+  const pickedRisk = pickedDef.risk && typeof pickedDef.risk === "object"
+    ? pickedDef.risk : null;
   const draft = {
     name: existing ? existing.name : quick ? "Hızlı Bot" : "",
-    period: existing ? existing.period : "1h",
+    period: existing ? existing.period : options.period || pickedDef.period || "1h",
     mode: existing ? existing.mode : "paper",
     cash: cfg ? cfg.cash : 100,
     maxPos: cfg ? (cfg.max_position_pct ?? 100) : quick ? 25 : 100,
-    coins: cfg ? (cfg.coins || []).slice() : presetCoins ? presetCoins.slice() : quick ? ["BTCUSDT", "ETHUSDT"] : [],
-    asset: (cfg && cfg.asset_class) || inferAssetClass((cfg ? (cfg.coins || [])[0] : presetCoins ? presetCoins[0] : "BTCUSDT") || "BTCUSDT"),
-    coinListId: cfg && cfg.coin_list ? cfg.coin_list.id : options.coinListId || "",
+    coins: cfg ? (cfg.coins || []).slice()
+      : suggestedList ? suggestedList.coins.slice()
+      : presetCoins ? presetCoins.slice() : quick ? ["BTCUSDT", "ETHUSDT"] : [],
+    asset: (cfg && cfg.asset_class) || inferAssetClass((cfg ? (cfg.coins || [])[0] : suggestedList ? suggestedList.coins[0] : presetCoins ? presetCoins[0] : "BTCUSDT") || "BTCUSDT"),
+    coinListId: cfg && cfg.coin_list ? cfg.coin_list.id
+      : options.coinListId || (suggestedList ? suggestedList.id : ""),
     strategies: existing
       ? ((cfg && cfg.strategies) || []).map((s) =>
           s.type === "custom" ? "custom:" + s.id
             : s.type === "ai" ? "ai:" + (s.model_id || s.id)
             : "builtin:" + s.name)
+      : picked ? [picked]
       : quick && quickPick ? [quickPick.key] : [],
-    risk: Object.assign({ dynamic_stop: false, static_stop: false, support_stop: true, take_profit: true }, (cfg && cfg.risk) || {}),
-    filters: Object.assign({ buy_ma_control: false, buy_bb_control: false, btc_regime: false }, (cfg && cfg.filters) || {}),
+    risk: Object.assign({ dynamic_stop: false, static_stop: false, support_stop: true, take_profit: true }, pickedRisk || {}, (cfg && cfg.risk) || {}),
+    filters: Object.assign(
+      { buy_ma_control: false, buy_bb_control: false, btc_regime: false },
+      pickedDef.filters && typeof pickedDef.filters === "object" ? pickedDef.filters : {},
+      (cfg && cfg.filters) || {}),
     autoRestart: existing ? !!existing.auto_restart : true,
     liquidate: cfg ? !!cfg.liquidate_on_start : false,
   };
@@ -4303,9 +4547,26 @@ function conditionText(cond) {
 
 function groupText(group) {
   if (!group) return "";
-  const parts = (group.conditions || []).map((c) => (c.conditions ? `(${groupText(c)})` : conditionText(c)));
+  const parts = (group.conditions || []).map((c) => nodeText(c));
   const joiner = (group.logic || "AND").toUpperCase() === "OR" ? " VEYA " : " VE ";
   return parts.filter(Boolean).join(joiner) || "—";
+}
+
+/* Gelişmiş düğümler (panelde kurulamaz ama korunur): `within_last_n`. */
+function advancedNodeText(node) {
+  if (!node) return "Gelişmiş kural";
+  if (node.type === "within_last_n") {
+    return `son ${node.lookback || "?"} mumda: ${nodeText(node.condition)}`;
+  }
+  if (node.type === "edge") return `sinyalin başladığı mum: ${nodeText(node.condition)}`;
+  return "Gelişmiş kural";
+}
+
+function nodeText(node) {
+  if (!node) return "";
+  if (node.conditions) return `(${groupText(node)})`;
+  if (node.type === "within_last_n" || node.type === "edge") return advancedNodeText(node);
+  return conditionText(node);
 }
 
 /* ---------- Şablonlar ---------- */
@@ -4700,6 +4961,32 @@ function operandEditor(operand, onStructural, onValue, depth = 0) {
   return box;
 }
 
+function advancedNodeEditor(node, onRemove) {
+  const wrap = document.createElement("div");
+  wrap.className = "rule";
+
+  const sentence = document.createElement("div");
+  sentence.className = "rule-sentence";
+  sentence.textContent = advancedNodeText(node);
+
+  const note = document.createElement("small");
+  note.className = "op-help";
+  note.textContent = "Gelişmiş kural — panelde düzenlenemez, kaydederken korunur.";
+
+  wrap.appendChild(sentence);
+  wrap.appendChild(note);
+
+  if (onRemove) {
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "ghost small";
+    del.textContent = "Kuralı sil";
+    del.addEventListener("click", onRemove);
+    wrap.appendChild(del);
+  }
+  return wrap;
+}
+
 function conditionEditor(cond, onStructural, onValue, onRemove) {
   const wrap = document.createElement("div");
   wrap.className = "rule";
@@ -4843,8 +5130,15 @@ function groupEditor(group, side, onChange, onValue, onRemove = null, depth = 0,
 
   group.conditions.forEach((item, index) => {
     const remove = () => { group.conditions.splice(index, 1); onChange(); };
-    if (item.conditions) wrap.appendChild(groupEditor(item, side, onChange, onValue, remove, depth + 1, index + 1));
-    else wrap.appendChild(conditionEditor(item, onChange, onValue, remove));
+    if (item.conditions) {
+      wrap.appendChild(groupEditor(item, side, onChange, onValue, remove, depth + 1, index + 1));
+    } else if (item.type === "within_last_n" || item.type === "edge" || !item.left) {
+      // Gelişmiş kural: düzenlenemez, ama silinmeden korunur. Burada normal
+      // koşul editörünü açmak `cond.left` tanımsız olduğu için çöküyordu.
+      wrap.appendChild(advancedNodeEditor(item, remove));
+    } else {
+      wrap.appendChild(conditionEditor(item, onChange, onValue, remove));
+    }
   });
 
   wrap.appendChild(quickAddBar(group, side, onChange, depth));
@@ -4956,7 +5250,8 @@ async function renderStrategies(root) {
     const isWrapper = !!def.builtin;
     const buy = isWrapper ? "Hazır motordan türetilmiş kopya" : groupText(def.buy);
     const sell = isWrapper ? "" : groupText(def.sell);
-    return `<div class="strat-item ${s.status === "archived" ? "is-archived" : ""}">
+    const search = [s.name, buy, sell, isWrapper ? def.builtin : ""].filter(Boolean).join(" ").toLowerCase();
+    return `<div class="strat-item ${s.status === "archived" ? "is-archived" : ""}" data-search="${esc(search)}">
       <div class="strat-item-main">
         <div class="row" style="gap:10px">
           <strong>${esc(s.name)}</strong>
@@ -4968,17 +5263,25 @@ async function renderStrategies(root) {
         <div class="strat-rules"><span class="rule-badge buy">AL</span> ${esc(buy || "—")}</div>
         ${sell ? `<div class="strat-rules"><span class="rule-badge sell">SAT</span> ${esc(sell)}</div>` : ""}
       </div>
-      <div class="row">
+      <div class="row strat-actions">
         <button class="small primary" data-edit="${esc(s.id)}">Düzenle</button>
         <button class="small" data-bt="${esc(s.id)}" data-btkind="custom">Backtest</button>
-        <button class="small ghost" data-dup="${esc(s.id)}">Kopyala</button>
-        <button class="small ghost" data-arch="${esc(s.id)}">${s.status === "archived" ? "Aktifleştir" : "Arşivle"}</button>
-        <button class="small danger" data-del="${esc(s.id)}" data-delname="${esc(s.name)}">Sil</button>
+        <button class="small" data-mkbot="${esc(s.id)}" data-mkbotkind="custom">Bot oluştur</button>
+        <details class="mini-menu">
+          <summary class="icon-btn" title="Diğer işlemler" aria-label="Diğer işlemler">⋯</summary>
+          <div class="mini-menu-pop">
+            <button type="button" data-dup="${esc(s.id)}">Kopyala</button>
+            <button type="button" data-arch="${esc(s.id)}">${s.status === "archived" ? "Aktifleştir" : "Arşivle"}</button>
+            <button type="button" class="danger" data-del="${esc(s.id)}" data-delname="${esc(s.name)}">Sil</button>
+          </div>
+        </details>
       </div>
     </div>`;
   };
 
-  const builtinCard = (b) => `<div class="strat-item ${b.archived ? "is-archived" : ""}">
+  const builtinCard = (b) => {
+    const search = [b.label, b.name].filter(Boolean).join(" ").toLowerCase();
+    return `<div class="strat-item ${b.archived ? "is-archived" : ""}" data-search="${esc(search)}">
       <div class="strat-item-main">
         <div class="row" style="gap:10px">
           <strong>${esc(b.label || b.name)}</strong>
@@ -4989,19 +5292,33 @@ async function renderStrategies(root) {
         </div>
         <div class="strat-rules muted small">Kod tabanlı hazır motor · kuralları görsel düzenlenemez, kopyalayıp kullanabilirsin.</div>
       </div>
-      <div class="row">
+      <div class="row strat-actions">
         <button class="small primary" data-bedt="${esc(b.name)}">Düzenle</button>
         <button class="small" data-bt="${esc(b.name)}" data-btkind="builtin">Backtest</button>
-        <button class="small ghost" data-bdup="${esc(b.name)}">Kopyala</button>
-        <button class="small ghost" data-barch="${esc(b.name)}">${b.archived ? "Aktifleştir" : "Arşivle"}</button>
+        <button class="small" data-mkbot="${esc(b.name)}" data-mkbotkind="builtin">Bot oluştur</button>
+        <details class="mini-menu">
+          <summary class="icon-btn" title="Diğer işlemler" aria-label="Diğer işlemler">⋯</summary>
+          <div class="mini-menu-pop">
+            <button type="button" data-bdup="${esc(b.name)}">Kopyala</button>
+            <button type="button" data-barch="${esc(b.name)}">${b.archived ? "Aktifleştir" : "Arşivle"}</button>
+          </div>
+        </details>
       </div>
     </div>`;
+  };
 
+  const archivedCount = custom.filter((s) => s.status === "archived").length
+    + builtin.filter((b) => b.archived).length;
+  const filters = state.strategyFilters || (state.strategyFilters = { q: "", kind: "all" });
   root.innerHTML = `
-    <div class="row between">
+    <div class="row between page-head">
       <div>
-        <h1 style="font-size:24px;margin:0 0 4px">Stratejiler</h1>
-        <p class="muted" style="margin:0">Hazır ve kendi stratejilerin tek listede; düzenle, backtest et, kopyala, arşivle veya sil.</p>
+        <p class="muted">Hazır ve kendi stratejilerin tek listede. Düzenle, backtest et, kopyala veya doğrudan bot oluştur.</p>
+        <div class="row small">
+          <span class="tag green">${activeCustom} kendi stratejin</span>
+          <span class="tag gray">${activeBuiltin} hazır motor</span>
+          ${archivedCount ? `<span class="tag gray">${archivedCount} arşivde</span>` : ""}
+        </div>
       </div>
       <div class="row">
         <button class="ghost" id="compare-strategies">Tümünü Karşılaştır</button>
@@ -5009,33 +5326,35 @@ async function renderStrategies(root) {
       </div>
     </div>
 
-    <div class="card mt">
-      <div class="row between">
-        <h3>Strateji kütüphanesi</h3>
-        <div class="row small">
-          <span class="tag green">${activeCustom} özel</span>
-          <span class="tag gray">${activeBuiltin} hazır</span>
+    <div class="card mt strat-library">
+      <div class="row between toolbar-row">
+        <label class="search-field">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 2a8 8 0 1 0 4.9 14.3l5 5 1.4-1.4-5-5A8 8 0 0 0 10 2Zm0 2a6 6 0 1 1 0 12 6 6 0 0 1 0-12Z"/></svg>
+          <input id="strat-search" type="search" placeholder="Strateji ara…" value="${esc(filters.q)}">
+        </label>
+        <div class="strat-filter row">
+          <button class="chip ${filters.kind === "all" ? "active" : ""}" data-filter="all" type="button">Tümü <b>${activeCustom + activeBuiltin}</b></button>
+          <button class="chip ${filters.kind === "custom" ? "active" : ""}" data-filter="custom" type="button">Kendi stratejilerim <b>${activeCustom}</b></button>
+          <button class="chip ${filters.kind === "builtin" ? "active" : ""}" data-filter="builtin" type="button">Hazır stratejiler <b>${activeBuiltin}</b></button>
+          <button class="chip ${filters.kind === "archived" ? "active" : ""}" data-filter="archived" type="button">Arşiv <b>${archivedCount}</b></button>
         </div>
-      </div>
-      <div class="strat-filter row mt">
-        <button class="chip active" data-filter="all" type="button">Tümü</button>
-        <button class="chip" data-filter="custom" type="button">Kendi stratejilerim</button>
-        <button class="chip" data-filter="builtin" type="button">Hazır stratejiler</button>
-        <button class="chip" data-filter="archived" type="button">Arşiv</button>
       </div>
       <div class="strat-list mt" id="strat-list">
         ${custom.map((s) => `<div data-kind="custom" data-archived="${s.status === "archived"}" class="${s.status === "archived" ? "hidden" : ""}">${customCard(s)}</div>`).join("")}
         ${builtin.map((b) => `<div data-kind="builtin" data-archived="${b.archived}" class="${b.archived ? "hidden" : ""}">${builtinCard(b)}</div>`).join("")}
       </div>
-      ${custom.length + builtin.length ? "" : '<div class="empty-state">Henüz strateji yok. “Yeni Strateji” ile başla.</div>'}
-    </div>
-
-    <div class="card mt ind-note">
-      <span class="muted small">
-        <b>Hazır stratejiler</b> kod tabanlıdır: silinemez, <b>Arşivle</b> ile listeden gizlenir.
-        <b>Kendi stratejilerin</b> ise <b>Sil</b> ile kalıcı olarak silinir (sürüm geçmişi ve
-        backtest kayıtları dahil). Bir botun kullandığı strateji silinmek istendiğinde uyarı çıkar.
-      </span>
+      ${custom.length + builtin.length ? `<div class="empty-state hidden" id="strat-no-match">
+        <strong>Eşleşen strateji yok</strong>
+        <p class="muted">Aramayı temizle veya farklı bir filtre seç.</p>
+      </div>` : '<div class="empty-state">Henüz strateji yok. “Yeni Strateji” ile başla.</div>'}
+      <details class="lib-help">
+        <summary>Strateji türleri ve silme davranışı</summary>
+        <p class="muted small">
+          <b>Hazır stratejiler</b> kod tabanlıdır: silinemez, <b>Arşivle</b> ile listeden gizlenir.
+          <b>Kendi stratejilerin</b> ise <b>Sil</b> ile kalıcı olarak silinir (sürüm geçmişi ve backtest kayıtları dahil).
+          Bir botun kullandığı strateji silinmek istendiğinde uyarı çıkar.
+        </p>
+      </details>
     </div>`;
 
   $("#new-strategy").addEventListener("click", () => openStrategyEditor(null));
@@ -5087,6 +5406,11 @@ async function renderStrategies(root) {
         { bestTimeframe: s && s.best_timeframe, periods: (s && s.timeframe_periods) || {} });
     });
   });
+  $$("[data-mkbot]").forEach((b) => {
+    const kind = b.dataset.mkbotkind || "custom";
+    const key = kind === "builtin" ? "builtin:" + b.dataset.mkbot : "custom:" + b.dataset.mkbot;
+    b.addEventListener("click", () => openBotForm(null, { strategies: [key] }));
+  });
   $$("[data-bedt]").forEach((b) => b.addEventListener("click", () => openBuiltinEditor(b.dataset.bedt, builtin)));
   $$("[data-bdup]").forEach((b) => b.addEventListener("click", async () => {
     try { await api(`/strategies/builtin/${encodeURIComponent(b.dataset.bdup)}/duplicate`, { method: "POST" }); toast("Kopyalandı"); route(); }
@@ -5103,18 +5427,36 @@ async function renderStrategies(root) {
     } catch (e) { toast(e.message, true); }
   }));
 
-  $$(".strat-filter [data-filter]").forEach((btn) => btn.addEventListener("click", () => {
-    const filter = btn.dataset.filter;
-    $$(".strat-filter [data-filter]").forEach((x) => x.classList.toggle("active", x === btn));
+  const applyStratFilters = () => {
+    const q = filters.q.trim().toLowerCase();
+    let shown = 0;
     $$("#strat-list > [data-kind]").forEach((wrap) => {
       const kind = wrap.dataset.kind;
       const archived = wrap.dataset.archived === "true";
-      const show = filter === "all" ? !archived
-        : filter === "archived" ? archived
-        : kind === filter && !archived;
+      const item = wrap.querySelector(".strat-item");
+      const matchQuery = !q || ((item && item.dataset.search) || "").includes(q);
+      const show = (filters.kind === "all" ? !archived
+        : filters.kind === "archived" ? archived
+        : kind === filters.kind && !archived) && matchQuery;
       wrap.classList.toggle("hidden", !show);
+      if (show) shown += 1;
     });
+    const empty = $("#strat-no-match");
+    if (empty) empty.classList.toggle("hidden", shown > 0);
+  };
+  $$(".strat-filter [data-filter]").forEach((btn) => btn.addEventListener("click", () => {
+    filters.kind = btn.dataset.filter;
+    $$(".strat-filter [data-filter]").forEach((x) => x.classList.toggle("active", x === btn));
+    applyStratFilters();
   }));
+  const search = $("#strat-search");
+  if (search) {
+    search.addEventListener("input", () => { filters.q = search.value; applyStratFilters(); });
+    search.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") { search.value = ""; filters.q = ""; applyStratFilters(); }
+    });
+  }
+  applyStratFilters();
 }
 
 function openWrapperEditor(existing) {
@@ -5611,6 +5953,8 @@ function renderBacktest(job) {
       fullHi,
       lo: fullLo,
       hi: fullHi,
+      yZoom: 1,
+      yCenter: null,
       label: `${r.coin || ""} ${r.period || ""}`.trim(),
     };
   }
@@ -5626,8 +5970,8 @@ function renderBacktest(job) {
           <div>
             <h3 style="margin:0">Fiyat ve işlem noktaları</h3>
             <p class="muted small" style="margin:3px 0 0">
-              <b>Fare tekerleği</b> ile yakınlaş, <b>sürükle</b> ile kaydır. Yakınlaşınca mumlar görünür.
-              Yeşil ▲ = alım; ▼ rengi çıkış nedenini gösterir. Tablodaki satıra tıklayınca grafik o işleme odaklanır.
+              <b>Fare tekerleği</b> ile yakınlaş, <b>sürükle</b> ile kaydır. Dikey ölçek için <b>sağdaki fiyat eksenini yukarı/aşağı sürükle</b> veya eksen üzerinde tekerleği kullan.
+              Yakınlaşınca mumlar görünür. Yeşil ▲ = alım; ▼ rengi çıkış nedenini gösterir. Tablodaki satıra tıklayınca grafik o işleme odaklanır.
             </p>
             <div class="chart-legend">
               <span class="legend-chip"><i style="background:#34d399"></i>alım</span>
@@ -6810,6 +7154,7 @@ window.tradeChart = async (tradeId) => {
     window.__btData = {
       markers: validMarks, price: prices, fullLo, fullHi, lo: fullLo, hi: fullHi,
       height: 400,
+      yZoom: 1, yCenter: null,
       entryPrice: entry ? Number(entry.price) : null,
       exitPrice: exit ? Number(exit.price) : null,
       label: `${d.coin || ""} ${d.period || ""}`.trim(),
@@ -6851,7 +7196,7 @@ window.tradeChart = async (tradeId) => {
       ${d.price_consistent === false ? `<p class="mt"><span class="tag amber">mum verisi işlem fiyatlarıyla uyuşmuyor</span>
         <span class="muted small">Bu kayıt farklı bir sembol/eski fiyatla oluşmuş olabilir; grafik çizilmedi, işlem bilgileri yukarıda.</span></p>` : ""}
       <div class="row between mt" style="gap:8px;flex-wrap:wrap">
-        <span class="muted small">tekerlek = yakınlaştır, sürükle = kaydır, fareyle üzerine gel = mum değerleri</span>
+        <span class="muted small">tekerlek = yakınlaştır, sürükle = kaydır, sağ eksende sürükle = dikey ölçek, fareyle üzerine gel = mum değerleri</span>
         <span class="row small" style="gap:8px">
           <button type="button" class="small ghost" onclick="window.tcZoom(1/1.7)" title="Yakınlaş">＋</button>
           <button type="button" class="small ghost" onclick="window.tcZoom(1.7)" title="Uzaklaş">−</button>
@@ -8490,7 +8835,12 @@ async function renderAI(root) {
 
 
 async function renderSettings(root) {
-  const [settings, coinlist, bots] = await Promise.all([api("/settings"), api("/settings/coinlist"), api("/bots")]);
+  const [settings, coinlist, bots, remoteAccess] = await Promise.all([
+    api("/settings"),
+    api("/settings/coinlist"),
+    api("/bots"),
+    api("/settings/remote-access").catch(() => ({})),
+  ]);
   const app = settings.app;
   const groups = settings.groups || [];
 
@@ -8565,6 +8915,79 @@ async function renderSettings(root) {
     }
 
     if (tabId === "security") {
+      const ra = remoteAccess || {};
+      const raMode = ra.mode || "off";
+      const raLan = ra.lan !== false;
+      const raKeys = Array.isArray(ra.keys) ? ra.keys : [];
+      const raKeyRows = raKeys.length
+        ? raKeys.map((k) => `
+          <div class="ra-key-row">
+            <div>
+              <b>${esc(k.name)}</b>
+              <span class="tag ${k.revoked ? "gray" : "green"}">${k.revoked ? "iptal" : "aktif"}</span>
+              <div class="muted small">
+                Oluşturuldu: ${esc(fmtDateT3(k.created_at))} (UTC+3)
+                · Son kullanım: ${esc(fmtDateT3(k.last_used_at))}
+                ${k.last_ip ? `· ${esc(k.last_ip)}` : ""}
+              </div>
+            </div>
+            ${k.revoked ? "" : `<button class="small danger" data-ra-revoke="${esc(k.id)}" type="button">İptal et</button>`}
+          </div>`).join("")
+        : '<div class="muted small">Henüz cihaz anahtarı yok. Aşağıdan oluşturun.</div>';
+      const raCard = `
+        <div class="card mt ra-card">
+          <div class="row between" style="align-items:flex-start;gap:12px;flex-wrap:wrap">
+            <div>
+              <h3 style="margin:0">Uzaktan erişim</h3>
+              <p class="muted small" style="margin:4px 0 0">
+                Tünel/dış ağ üzerinden panele yalnızca <b>yetkili cihazlar</b> girebilsin.
+                Yerel ağ her zaman serbesttir; cihaz anahtarı bir kez girildikten sonra
+                o tarayıcıda hatırlanır.
+              </p>
+            </div>
+            <span class="tag ${raMode === "off" ? "amber" : "green"}">
+              ${raMode === "off" ? "Koruma kapalı" : "Koruma açık"}
+            </span>
+          </div>
+          ${!raLan ? `<div class="tool-note mt">Bu ekran uzaktan açıldı. Güvenlik için cihaz anahtarı işlemleri yalnızca <b>yerel ağdan</b> yapılabilir.</div>` : ""}
+          <div class="row mt" style="align-items:flex-end;gap:10px;flex-wrap:wrap">
+            ${field("Koruma modu", `<select id="ra-mode" ${raLan ? "" : "disabled"}>
+              <option value="off"${raMode === "off" ? " selected" : ""}>Kapalı (yalnızca yerel kullanım)</option>
+              <option value="key"${raMode === "key" ? " selected" : ""}>Cihaz anahtarı (önerilen)</option>
+              <option value="cert-or-key"${raMode === "cert-or-key" ? " selected" : ""}>Sertifika veya anahtar</option>
+              <option value="cert"${raMode === "cert" ? " selected" : ""}>Yalnızca istemci sertifikası</option>
+            </select>`)}
+            <label class="pf wide" style="flex:1 1 320px">Tünel alan adı (virgülle ayır, boş = tüm dış istekler)
+              <input id="ra-hosts" value="${esc((ra.hosts || []).join(", "))}" placeholder="tradeai.ornek.com, *.ornek.com" ${raLan ? "" : "disabled"}>
+            </label>
+            <button class="primary" id="ra-save" type="button" ${raLan ? "" : "disabled"}>Kaydet</button>
+          </div>
+          <p class="muted small mt">
+            <b>Önerilen:</b> Cihaz anahtarı modu. Alan adı boş bırakılırsa yerel ağ dışındaki
+            <b>tüm</b> istekler anahtar ister; böylece tüneli açmak tek başına erişim vermez.
+            <b>Sertifika</b> modu Cloudflare'de istemci sertifikası (mTLS) kuralı gerektirir.
+          </p>
+          <hr class="sep">
+          <div class="row between" style="align-items:flex-end;gap:10px;flex-wrap:wrap">
+            <div>
+              <h4 style="margin:0">Cihaz anahtarları</h4>
+              <p class="muted small" style="margin:3px 0 0">
+                Anahtar yalnızca oluşturulduğu an gösterilir. Cihazda <code>/device-login</code>
+                adresine girip anahtarı yazın veya indirdiğiniz dosyayı saklayın.
+              </p>
+            </div>
+            <div class="row" style="gap:8px">
+              <input id="ra-key-name" placeholder="Telefon" maxlength="60" style="width:150px" ${raLan ? "" : "disabled"}>
+              <button class="primary" id="ra-key-create" type="button" ${raLan ? "" : "disabled"}>Anahtar oluştur</button>
+            </div>
+          </div>
+          <div id="ra-newkey" class="mt"></div>
+          <div class="ra-key-list mt">${raKeyRows}</div>
+          <p class="muted small mt">
+            Hazır bağlantı: <a href="/device-login" target="_blank" rel="noopener">/device-login</a>
+            · Teknik ayrıntılar: <a href="/docs/CLOUDFLARE_TUNNEL.md" target="_blank" rel="noopener">Cloudflare Tunnel belgesi</a>
+          </p>
+        </div>`;
       panel.innerHTML = `
         <div class="grid c2">
           <div class="card">
@@ -8572,15 +8995,6 @@ async function renderSettings(root) {
             ${field("Mevcut şifre", `<input id="pw-old" type="password" autocomplete="current-password">`)}
             ${field("Yeni şifre", `<input id="pw-new" type="password" autocomplete="new-password">`)}
             <button class="primary mt" id="pw-save" type="button">Şifreyi değiştir</button>
-            <hr class="sep">
-            <h3>Uzaktan erişim anahtarları</h3>
-            <p class="muted small">
-              Dış ağdan (telefon) giriş için cihaz anahtarı oluştur. Bu sayfa yalnızca
-              yerel ağda açılabilir; dış ağdan anahtarsız hiçbir sayfa görünmez.
-            </p>
-            <a class="small" href="/setup/device" target="_blank" rel="noopener">
-              Cihaz anahtarlarını yönet →
-            </a>
           </div>
           <div class="card danger-card">
             <h3>Tehlikeli işlemler</h3>
@@ -8604,7 +9018,8 @@ async function renderSettings(root) {
             </select>`)}
             <button class="danger mt" data-danger="reset-stats" type="button">İstatistikleri sıfırla</button>
           </div>
-        </div>`;
+        </div>
+        ${raCard}`;
       $("#pw-save").addEventListener("click", async () => {
         try {
           await api("/auth/change-password", { method: "POST", body: { current_password: $("#pw-old").value, new_password: $("#pw-new").value } });
@@ -8640,6 +9055,73 @@ async function renderSettings(root) {
           } else {
             toast(`${res.results.length} işlem sonucu alındı`);
           }
+        } catch (e) { toast(e.message, true); }
+      }));
+
+      $("#ra-save").addEventListener("click", async () => {
+        try {
+          const body = {
+            mode: $("#ra-mode").value,
+            hosts: $("#ra-hosts").value.trim(),
+          };
+          if (body.mode !== "off" && !raKeys.some((k) => !k.revoked)) {
+            const ok = await confirmDialog(
+              "Anahtar yok",
+              "Koruma açılıyor ama aktif cihaz anahtarı yok. Yerel ağdan anahtar oluşturana kadar dışarıdan kimse giremez. Devam edilsin mi?",
+            );
+            if (!ok) return;
+          }
+          await api("/settings/remote-access", { method: "PUT", body });
+          toast("Uzaktan erişim güncellendi");
+          route();
+        } catch (e) { toast(e.message, true); }
+      });
+
+      $("#ra-key-create").addEventListener("click", async () => {
+        try {
+          const name = $("#ra-key-name").value.trim() || "Cihaz";
+          const res = await api("/settings/remote-access/keys", { method: "POST", body: { name } });
+          const box = $("#ra-newkey");
+          box.innerHTML = `
+            <div class="keybox">${esc(res.key)}</div>
+            <div class="row mt">
+              <button class="small" id="ra-key-copy" type="button">Kopyala</button>
+              <button class="small" id="ra-key-download" type="button">Anahtarı indir (.txt)</button>
+              <span class="muted small">Bu anahtar bir daha gösterilmez.</span>
+            </div>`;
+          const download = () => {
+            const blob = new Blob(
+              [`TradeAIBot cihaz anahtarı\n\n${res.key}\n\nKullanım: /device-login adresinde bu anahtarı girin.\n`],
+              { type: "text/plain;charset=utf-8" },
+            );
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = "tradeai-cihaz-anahtari.txt";
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+          };
+          $("#ra-key-copy").addEventListener("click", async () => {
+            try {
+              await navigator.clipboard.writeText(res.key);
+              toast("Anahtar kopyalandı");
+            } catch (e) { toast("Kopyalanamadı; anahtarı elle seçin", true); }
+          });
+          $("#ra-key-download").addEventListener("click", download);
+          download();
+          toast("Anahtar oluşturuldu ve indirildi");
+          route();
+        } catch (e) { toast(e.message, true); }
+      });
+
+      $$("[data-ra-revoke]").forEach((b) => b.addEventListener("click", async () => {
+        if (!confirm("Bu cihaz anahtarı iptal edilsin mi? Anahtarı kullanan cihazlar erişemez.")) return;
+        try {
+          await api(`/settings/remote-access/keys/${encodeURIComponent(b.dataset.raRevoke)}`, { method: "DELETE" });
+          toast("Anahtar iptal edildi");
+          route();
         } catch (e) { toast(e.message, true); }
       }));
       return;

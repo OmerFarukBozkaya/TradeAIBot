@@ -67,26 +67,34 @@ def _load(coins, start, end):
     return data, btc, failed
 
 
-def portfolio(data, btc, risk_pct, positions, allocation, btc_regime):
+def _spec(name: str):
+    """CLI strateji adı → motor referansı (hazır veya özel kimlik)."""
+    if name.startswith("custom_"):
+        return {"type": "custom", "id": name}
+    return {"type": "builtin", "name": name}
+
+
+def portfolio(data, btc, risk_pct, positions, allocation, btc_regime,
+              strategy="TrendRider"):
     return pbt.run_portfolio({
         "coins": list(data.keys()), "period": "4h", "limit": 8000,
         "cash": 1000,
         "risk": {**ACCEPTED_RISK, "risk_per_trade_pct": risk_pct},
         "portfolio": {**ACCEPTED_PORT, "max_positions": positions,
                       "allocation_pct": allocation},
-        "strategy": {"type": "builtin", "name": "TrendRider"},
+        "strategy": _spec(strategy),
         "filters": {"btc_regime": btc_regime},
         "_data": data, "_btc_data": btc,
     })["metrics"]
 
 
-def standalone(data, btc, risk_pct, btc_regime):
+def standalone(data, btc, risk_pct, btc_regime, strategy="TrendRider"):
     """Panelin 'her coin ayrı bot' kurulumu: eşit bölünmüş sermaye."""
     cash_each = 1000.0 / max(1, len(data))
     returns, dds = [], []
     for coin, series in data.items():
         res = jr.run_backtest({
-            "strategy": {"type": "builtin", "name": "TrendRider"},
+            "strategy": _spec(strategy),
             "coin": coin, "period": "4h", "cash": cash_each, "limit": 8000,
             "risk": {**ACCEPTED_RISK, "risk_per_trade_pct": risk_pct},
             "filters": {"btc_regime": btc_regime},
@@ -118,6 +126,8 @@ def main() -> int:
     ap.add_argument("--standalone", action="store_true",
                     help="Her coin ayrı bot (portföy yerine)")
     ap.add_argument("--no-btc-regime", action="store_true")
+    ap.add_argument("--strategy", default="TrendRider",
+                    help="Hazır strateji adı veya custom_ kimliği")
     ap.add_argument("--json", default="")
     args = ap.parse_args()
 
@@ -126,7 +136,7 @@ def main() -> int:
         print("Bilinmeyen yıl. Seçenekler: " + ", ".join(y[2] for y in YEARS))
         return 2
 
-    print(f"Yapı: TrendRider · Donchian 30 · "
+    print(f"Yapı: {args.strategy} · Donchian 30 · "
           f"{'her coin ayrı bot' if args.standalone else f'{args.positions} poz × %{args.allocation:g}'}"
           f" · risk %{args.risk:g} · BTC rejim "
           f"{'kapalı' if args.no_btc_regime else 'açık'}\n", flush=True)
@@ -142,10 +152,12 @@ def main() -> int:
             continue
         try:
             if args.standalone:
-                m = standalone(data, btc, args.risk, not args.no_btc_regime)
+                m = standalone(data, btc, args.risk, not args.no_btc_regime,
+                               args.strategy)
             else:
                 m = portfolio(data, btc, args.risk, args.positions,
-                              args.allocation, not args.no_btc_regime)
+                              args.allocation, not args.no_btc_regime,
+                              args.strategy)
         except Exception as exc:  # noqa: BLE001
             print(f"  hata: {exc}", flush=True)
             continue
@@ -175,7 +187,7 @@ def main() -> int:
 
     if args.json:
         payload = {"structure": {
-            "strategy": "TrendRider", "profit_exit_donchian": 30,
+            "strategy": args.strategy, "profit_exit_donchian": 30,
             "risk_pct": args.risk, "positions": args.positions,
             "allocation_pct": args.allocation, "portfolio": not args.standalone,
             "btc_regime": not args.no_btc_regime,
@@ -188,4 +200,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 

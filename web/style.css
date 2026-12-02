@@ -1321,9 +1321,105 @@ select.ind-select {
 
 /* ---------- Strateji kütüphanesi ---------- */
 .strat-filter { gap: 6px; }
-.strat-filter .chip { display: inline-flex; align-items: center; }
+.strat-filter .chip { display: inline-flex; align-items: center; gap: 6px; }
+.strat-filter .chip b {
+  font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 99px;
+  background: rgba(148, 163, 184, .16); color: var(--text-dim);
+}
+.strat-filter .chip.active b { background: rgba(56, 189, 248, .28); color: #e0f2fe; }
 .strat-list > [data-kind] .strat-item { margin-bottom: 8px; }
 .strat-list > [data-kind].hidden { display: none; }
+.strat-actions { flex-wrap: nowrap; }
+
+/* ---------- Araç çubuğu (liste arama/filtre) ---------- */
+.toolbar { padding: 12px 14px; }
+.toolbar-row { gap: 12px; flex-wrap: wrap; }
+.toolbar-tools { gap: 8px; }
+.search-field {
+  display: flex; align-items: center; gap: 8px;
+  flex: 1 1 240px; min-width: 180px; max-width: 420px;
+  padding: 8px 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: rgba(6, 11, 20, 0.55);
+  transition: border-color .18s ease;
+}
+.search-field:focus-within { border-color: rgba(56, 189, 248, .55); }
+.search-field svg { width: 15px; height: 15px; fill: currentColor; color: var(--muted); flex-shrink: 0; }
+.search-field input {
+  flex: 1; min-width: 0; border: none; outline: none; background: transparent;
+  color: var(--text); font-size: 12.5px; font-family: var(--font);
+}
+.search-field input::-webkit-search-cancel-button { filter: invert(.6); }
+.toolbar-select {
+  padding: 7px 10px; border-radius: 9px; border: 1px solid var(--line);
+  background: rgba(6, 11, 20, 0.55); color: var(--text-dim);
+  font-size: 11.5px; font-family: var(--font); cursor: pointer;
+}
+.seg { display: flex; flex-wrap: wrap; gap: 4px; }
+
+/* ---------- Bot kartı katlanır detay ---------- */
+.bot-details {
+  border-top: 1px solid var(--line); padding-top: 8px;
+  font-size: 11.5px;
+}
+.bot-details > summary {
+  cursor: pointer; color: var(--muted); font-weight: 600;
+  list-style: none; display: inline-flex; align-items: center; gap: 6px;
+}
+.bot-details > summary::-webkit-details-marker { display: none; }
+.bot-details > summary::before { content: "▸"; font-size: 10px; transition: transform .15s ease; }
+.bot-details[open] > summary::before { transform: rotate(90deg); }
+.bot-details > summary:hover { color: var(--text-dim); }
+.bot-details .pnl-note { margin-top: 6px; }
+
+/* ---------- Küçük açılır menü ---------- */
+.mini-menu { position: relative; }
+.mini-menu > summary { list-style: none; cursor: pointer; }
+.mini-menu > summary::-webkit-details-marker { display: none; }
+.mini-menu-pop {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 30;
+  min-width: 150px; padding: 5px;
+  display: flex; flex-direction: column; gap: 2px;
+  border: 1px solid var(--line-strong); border-radius: 10px;
+  background: rgba(10, 16, 27, 0.98);
+  box-shadow: 0 18px 42px -18px rgba(0, 0, 0, .9);
+}
+.mini-menu-pop button {
+  width: 100%; text-align: left; justify-content: flex-start;
+  padding: 7px 10px; border: none; background: transparent;
+  border-radius: 7px; font-size: 12px; color: var(--text-dim);
+}
+.mini-menu-pop button:hover { background: rgba(56, 189, 248, .1); color: var(--text); }
+.mini-menu-pop button.danger { color: #fda4af; }
+.mini-menu-pop button.danger:hover { background: var(--red-soft); }
+
+/* ---------- Strateji kütüphanesi yardım ---------- */
+.strat-library { overflow: visible; }
+.lib-help { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+.lib-help > summary {
+  cursor: pointer; color: var(--muted); font-size: 11.5px; font-weight: 600;
+  list-style: none; display: inline-flex; align-items: center; gap: 6px;
+}
+.lib-help > summary::-webkit-details-marker { display: none; }
+.lib-help > summary::before { content: "ⓘ"; }
+.lib-help > summary:hover { color: var(--text-dim); }
+.lib-help p { margin: 8px 0 0; }
+
+/* ---------- Uzaktan erişim ---------- */
+.ra-card .keybox {
+  padding: 11px 12px; border-radius: 10px;
+  background: rgba(6, 11, 20, 0.7);
+  border: 1px dashed rgba(52, 211, 153, 0.4);
+  font-family: var(--mono); font-size: 12.5px;
+  color: #a7f3d0; word-break: break-all;
+}
+.ra-key-list { display: flex; flex-direction: column; gap: 8px; }
+.ra-key-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: rgba(8, 13, 23, 0.5);
+  flex-wrap: wrap;
+}
+.ra-key-row b { margin-right: 6px; }
 
 /* ---------- Ayarlar ---------- */
 .settings-hero {

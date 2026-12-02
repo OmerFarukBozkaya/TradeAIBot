@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from app import db
@@ -219,6 +219,77 @@ async def delete_secret(key: str):
     runtime_settings.clear_secret(key)
     db.log_event(None, f"Gizli ayar kaldırıldı: {key}", "warning")
     return {"ok": True}
+
+
+# --- Uzaktan erişim (cihaz anahtarları) -----------------------------------
+class RemoteAccessBody(BaseModel):
+    mode: Optional[str] = None
+    hosts: Optional[str] = None
+
+
+class DeviceKeyBody(BaseModel):
+    name: str = "Cihaz"
+
+
+@router.get("/remote-access")
+async def get_remote_access(request: Request):
+    from app import remote_access
+
+    data = remote_access.status()
+    data["lan"] = remote_access.is_lan_request(request)
+    data["keys"] = remote_access.list_keys()
+    return data
+
+
+def _require_lan(request: Request) -> None:
+    from app import remote_access
+
+    if not remote_access.is_lan_request(request):
+        raise HTTPException(
+            403, "Cihaz anahtarları yalnızca yerel ağdan yönetilebilir"
+        )
+
+
+@router.put("/remote-access")
+async def update_remote_access(body: RemoteAccessBody, request: Request):
+    from app import remote_access
+
+    _require_lan(request)
+    # Koruma açılırken anahtar yoksa dışarıdan kimse giremez; yine de izin
+    # veriyoruz (yerel ağdan anahtar oluşturulabilsin) ama panelde uyarı var.
+    try:
+        remote_access.set_runtime(mode_value=body.mode, hosts=body.hosts)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    data = remote_access.status()
+    data["lan"] = True
+    data["keys"] = remote_access.list_keys()
+    db.log_event(
+        None,
+        f"Uzaktan erişim güncellendi: mod={data['mode']}, host={','.join(data['hosts']) or '(tümü)'}",
+        "warning",
+    )
+    return data
+
+
+@router.post("/remote-access/keys")
+async def create_remote_key(body: DeviceKeyBody, request: Request):
+    from app import remote_access
+
+    _require_lan(request)
+    raw, meta = remote_access.create_key(body.name)
+    return {"key": raw, "id": meta["id"], "name": meta["name"], "created_at": meta["created_at"]}
+
+
+@router.delete("/remote-access/keys/{key_id}")
+async def revoke_remote_key(key_id: str, request: Request):
+    from app import remote_access
+
+    _require_lan(request)
+    if not remote_access.revoke_key(key_id):
+        raise HTTPException(404, "Anahtar bulunamadı")
+    return {"ok": True}
+
 
 
 @router.post("/test/mail")

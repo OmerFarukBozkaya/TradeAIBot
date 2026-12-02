@@ -172,13 +172,16 @@ class Settings(metaclass=_SettingsMeta):
 
     # --- Uzaktan erişim kapısı (Cloudflare Tunnel) ---
     # off | key | cert | cert-or-key
-    #   off         : hiçbir şey engellenmez (varsayılan; yerel ağ gibi çalışır)
+    #   off         : hiçbir şey engellenmez (yerel ağ gibi çalışır)
     #   key         : yalnızca cihaz anahtarı (Cloudflare'de ayar GEREKMEZ)
     #   cert        : yalnızca istemci sertifikası (Cloudflare başlığı iletmeli)
     #   cert-or-key : ikisinden biri yeterli
-    REMOTE_ACCESS_MODE = (os.getenv("REMOTE_ACCESS_MODE", "off").strip().lower() or "off")
-    # Bu kapı yalnızca listelenen hostname'lerde uygulanır (virgülle ayrılır).
-    # Boşsa kapı kapalıdır: yanlışlıkla her hostname'i kilitlememek için.
+    # Güvenli varsayılan: "key". Yerel ağ her zaman serbesttir; tünel/dış ağ
+    # istekleri cihaz anahtarı olmadan hiçbir sayfaya ulaşamaz.
+    REMOTE_ACCESS_MODE = (os.getenv("REMOTE_ACCESS_MODE", "key").strip().lower() or "key")
+    # Bu kapı yalnızca listelenen hostname'lerde uygulanır (virgülle ayrılır,
+    # "*.ornek.com" joker desteklenir). Boşsa yerel ağ dışındaki tüm istekler
+    # kapıya takılır: yalnızca tüneli açmak herkesin girmesi anlamına gelmez.
     REMOTE_ACCESS_HOST = os.getenv("REMOTE_ACCESS_HOST", "").strip()
     # Cloudflare Transform Rule bu başlığa cf.tls_client_auth.cert_verified yazar.
     REMOTE_CERT_HEADER = (

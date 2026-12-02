@@ -103,7 +103,29 @@ def test_chart_supports_pointer_pan_wheel_zoom_double_click_reset():
     assert "Math.pow(1.0018" in wheel
     # Sürükleme sırasında crosshair kapalı.
     hover = JS.split("function _chartHoverMove(ev) {", 1)[1].split("\n}", 1)[0]
-    assert "if (TC.drag) return;" in hover
+    assert "if (TC.drag || TC.vdrag) return;" in hover
+
+
+def test_chart_supports_vertical_scale():
+    """Dikey ölçek: sağ eksende sürükleme/tekerlek ve görünür aralığa göre otomatik ölçek."""
+    assert "yZoom" in JS and "yCenter" in JS
+    assert "tcScaleY" in JS
+    # Yalnızca görünür işlemlerin fiyatları ölçeğe katılır; tüm seri değil.
+    redraw = JS.split("function tcRedraw()", 1)[1].split("\n}", 1)[0]
+    assert "extraPrices: ms.map((m) => Number(m.price))" in redraw
+    assert "extraPrices: (d.markers" not in redraw
+    # Eksen sürüklemesi fiyat ekseni bölgesinde başlar.
+    down = JS.split("window.tcDown = (ev) => {", 1)[1].split("let _tcDragRaf", 1)[0]
+    assert "TC.vdrag" in down
+    assert "geom.w - geom.pad.right" in down
+    # Tekerlek eksen üzerindeyken dikey ölçekler.
+    wheel = JS.split("window.tcWheel = (ev) => {", 1)[1].split("window.tcDown", 1)[0]
+    assert "inAxis" in wheel
+    assert "tcScaleY(" in wheel
+    # Sıfırlama dikey ölçeği de temizler.
+    reset = JS.split("window.tcReset = () => {", 1)[1].split("window.tcWheel", 1)[0]
+    assert "d.yZoom = 1" in reset
+    assert "d.yCenter = null" in reset
 
 
 def test_pan_cursor_styles_exist():

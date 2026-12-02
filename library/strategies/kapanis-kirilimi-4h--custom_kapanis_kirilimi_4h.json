@@ -1,0 +1,124 @@
+{
+  "kind": "strategy",
+  "schema": 1,
+  "id": "custom_kapanis_kirilimi_4h",
+  "name": "Kapanış Kırılımı 4h",
+  "version": 1,
+  "status": "active",
+  "definition": {
+    "name": "Kapanış Kırılımı 4h",
+    "description": "TrendRider'ın panelde düzenlenebilir kopyası. AL: kapanış önceki 40 kapanışın zirvesini aşar, EMA50 > EMA200 ve ADX > 18; kırılım son 10 mumda taze olmalı. SAT: kapanış önceki 40 kapanışın dibinin altına iner veya EMA50 < EMA200. Portföy ölçümü (16 coin, 4h, 12 pozisyon × %12, risk %5): 2022 +%1 · 2023 +%69 · 2024 +%212 · 2025 +%19 · ort +%75,4 · DD %35. Not: hazır TrendRider aynı dönemde ort +%98,0 üretir; bu strateji düzenleme/deneme için başlangıç noktasıdır.",
+    "period": "4h",
+    "suggested_coin_list": "Trend 4h Seçkin",
+    "risk": {
+      "stop_atr": 3.0,
+      "trail_atr": 6.0,
+      "trail_after_pct": 10.0,
+      "breakeven_pct": 20.0,
+      "profit_exit_donchian": 30,
+      "cooldown": 5,
+      "risk_per_trade_pct": 5.0,
+      "max_positions": 12,
+      "allocation_pct": 12.0
+    },
+    "filters": {
+      "btc_regime": true
+    },
+    "buy": {
+      "logic": "AND",
+      "conditions": [
+        {
+          "left": { "type": "price", "field": "close" },
+          "op": "gt",
+          "right": {
+            "type": "offset",
+            "shift": 1,
+            "operand": {
+              "type": "indicator",
+              "id": "HHV",
+              "params": { "length": 40 },
+              "output": "value"
+            }
+          }
+        },
+        {
+          "left": {
+            "type": "indicator",
+            "id": "EMA",
+            "params": { "length": 50 },
+            "output": "value"
+          },
+          "op": "gt",
+          "right": {
+            "type": "indicator",
+            "id": "EMA",
+            "params": { "length": 200 },
+            "output": "value"
+          }
+        },
+        {
+          "left": {
+            "type": "indicator",
+            "id": "ADX",
+            "params": { "length": 14 },
+            "output": "adx"
+          },
+          "op": "gt",
+          "right": { "type": "constant", "value": 18 }
+        },
+        {
+          "type": "within_last_n",
+          "lookback": 10,
+          "condition": {
+            "left": { "type": "price", "field": "close" },
+            "op": "lte",
+            "right": {
+              "type": "offset",
+              "shift": 1,
+              "operand": {
+                "type": "indicator",
+                "id": "HHV",
+                "params": { "length": 40 },
+                "output": "value"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "sell": {
+      "logic": "OR",
+      "conditions": [
+        {
+          "left": { "type": "price", "field": "close" },
+          "op": "lt",
+          "right": {
+            "type": "offset",
+            "shift": 1,
+            "operand": {
+              "type": "indicator",
+              "id": "LLV",
+              "params": { "length": 40 },
+              "output": "value"
+            }
+          }
+        },
+        {
+          "left": {
+            "type": "indicator",
+            "id": "EMA",
+            "params": { "length": 50 },
+            "output": "value"
+          },
+          "op": "lt",
+          "right": {
+            "type": "indicator",
+            "id": "EMA",
+            "params": { "length": 200 },
+            "output": "value"
+          }
+        }
+      ]
+    }
+  }
+}

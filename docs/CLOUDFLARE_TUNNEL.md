@@ -195,18 +195,22 @@ gerekmez.
 
 ### A. Cihaz anahtarı (Cloudflare'de ayar yok)
 
-Kapı **yalnızca senin hostname'inde** çalışır; başka siteler etkilenmez.
-Yerel ağ erişimi bozulmaz.
+Kapı varsayılan olarak **açıktır** (`REMOTE_ACCESS_MODE=key`). `REMOTE_ACCESS_HOST`
+boşsa yerel ağ dışındaki tüm istekler anahtar ister; yani yalnızca tüneli
+açmak herkesin panele girmesi anlamına gelmez. Yerel ağ erişimi bozulmaz.
+İstersen alan adını daraltabilirsin:
 
-**1) `.env`:**
+**1) `.env` (isteğe bağlı sıkılaştırma):**
 
 ```env
 REMOTE_ACCESS_MODE=key
-REMOTE_ACCESS_HOST=tradeai.studiowl.com.tr
+REMOTE_ACCESS_HOST=tradeai.studiowl.com.tr     # veya *.studiowl.com.tr
 REMOTE_ALLOW_LAN=true
 ```
 
-**2) Yeniden başlat:**
+Panelden de değiştirilebilir: **Ayarlar → Güvenlik → Uzaktan erişim**.
+
+**2) Yeniden başlat (yalnızca `.env` değiştiyse):**
 
 ```bash
 docker compose --profile tunnel up -d
@@ -215,10 +219,10 @@ docker compose --profile tunnel up -d
 **3) Yerel ağdan anahtar oluştur** (telefon değil, evdeki bilgisayar):
 
 1. `http://192.168.1.100:8089` ile panele gir (normal şifrenle).
-2. Tarayıcıda `http://192.168.1.100:8089/setup/device` adresini aç.
-3. Cihaz adı yaz (ör. `Telefon`) → **Yeni anahtar oluştur**.
-4. Ekranda `tk_...` ile başlayan anahtar **yalnızca bir kez** görünür.
-   Kopyala (bu sayfa dış ağdan açılamaz; güvenlik gereği).
+2. **Ayarlar → Güvenlik → Uzaktan erişim** bölümüne git.
+3. Cihaz adı yaz (ör. `Telefon`) → **Anahtar oluştur**.
+4. Ekranda `tk_...` ile başlayan anahtar **yalnızca bir kez** görünür ve
+   otomatik olarak `tradeai-cihaz-anahtari.txt` indirilir.
 
 **4) Telefonda bir kez gir:**
 
@@ -243,7 +247,8 @@ curl -sI https://tradeai.studiowl.com.tr -H "X-Device-Key: tk_..."
 > **API istemcileri** için anahtar `X-Device-Key: tk_...` başlığıyla da
 > gönderilebilir.
 
-**Anahtar yönetimi** (`/setup/device`, yalnız yerel ağ):
+**Anahtar yönetimi** (Ayarlar → Güvenlik, yalnız yerel ağ; eski arayüz:
+`/setup/device`):
 
 - Her cihaz için ayrı anahtar → telefon kaybolursa yalnız onu **İptal et**.
 - İptal anında geçersiz olur (her istekte veritabanından doğrulanır).
@@ -437,7 +442,7 @@ Telefonda kod için e-posta uygulamanız açık olmalı.
 | Belirti | Olası neden / çözüm |
 |---|---|
 | `1033 Argo Tunnel error` | cloudflared çalışmıyor: `docker logs tradeai-tunnel`; token doğru mu? |
-| Dış ağda herkes giriyor | `REMOTE_ACCESS_MODE` hâlâ `off` ya da `REMOTE_ACCESS_HOST` boş. `.env`'i düzeltip yeniden başlat. |
+| Dış ağda herkes giriyor | `REMOTE_ACCESS_MODE=off` olabilir. **Ayarlar → Güvenlik → Uzaktan erişim** bölümünde modu `Cihaz anahtarı` yap veya `.env`'de `REMOTE_ACCESS_MODE=key` kullan. |
 | Yerel ağda da "erişim yetkiniz yok" | `REMOTE_ALLOW_LAN=false` olabilir ya da istek `cf-ray` başlığıyla geliyor (tünel üzerinden). LAN'dan doğrudan `http://192.168.1.100:8089` kullan. |
 | `/setup/device` "yalnızca yerel ağda açılabilir" diyor | Dış ağdan/tünel üzerinden açılmış. Evdeki ağdan dene. |
 | `/setup/device` giriş ekranına atıyor | Panelde oturum yok. Önce normal şifreyle panele gir, sonra bu adresi aç. |

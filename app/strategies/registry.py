@@ -137,6 +137,30 @@ def _donchian(data, params):
     return {"upper": upper, "lower": lower, "middle": middle}
 
 
+def _hhv(data, params):
+    """Kapanış zirvesi: son `length` kapanışın en yükseği.
+
+    Donchian'dan farkı **high/low değil kapanış** kullanmasıdır; TrendRider
+    gibi kapanış kırılımıyla çalışan stratejiler bunu gerektirir.
+    """
+    values = _series(data, "close")
+    length = max(2, int(params.get("length", 40)))
+    out: List[Optional[float]] = [None] * len(values)
+    for i in range(length - 1, len(values)):
+        out[i] = max(values[i - length + 1:i + 1])
+    return {"value": out}
+
+
+def _llv(data, params):
+    """Kapanış dibi: son `length` kapanışın en düşüğü (HHV'nin tersi)."""
+    values = _series(data, "close")
+    length = max(2, int(params.get("length", 40)))
+    out: List[Optional[float]] = [None] * len(values)
+    for i in range(length - 1, len(values)):
+        out[i] = min(values[i - length + 1:i + 1])
+    return {"value": out}
+
+
 def _mfi(data, params):
     value = Indikator.MFI(
         _series(data, "high"), _series(data, "low"), _series(data, "close"),
@@ -539,6 +563,20 @@ INDICATORS: Dict[str, Dict[str, Any]] = {
         "outputs": ["upper", "lower", "middle"],
         "fn": _donchian,
     },
+    "HHV": {
+        "label": "Kapanış Zirvesi (HHV)",
+        "category": "trend",
+        "params": _make_params(("length", "Periyot", 40, 2, 200, 1)),
+        "outputs": ["value"],
+        "fn": _hhv,
+    },
+    "LLV": {
+        "label": "Kapanış Dibi (LLV)",
+        "category": "trend",
+        "params": _make_params(("length", "Periyot", 40, 2, 200, 1)),
+        "outputs": ["value"],
+        "fn": _llv,
+    },
     "CCI": {
         "label": "CCI",
         "category": "momentum",
@@ -660,12 +698,25 @@ class IndicatorCache:
         return outputs[output]
 
 
+# Isınma çarpanı: indikatörün içinde birden fazla kademe varsa (ör. QQE'de
+# RSI → yumuşatma → RSI ortalaması → Bollinger) tek `length` yetmez. Yalnızca
+# gerçekten kademeli olanlar çarpan alır; kalanlar `length + 10` ile ölçülür.
+WARMUP_MULTIPLIER: Dict[str, int] = {
+    "QQE_MOD": 3,
+}
+
+
 def warmup_of(definition: Dict[str, Any]) -> int:
     """Tanımdaki en uzun parametreyi baz alarak gereken mum sayısını tahmin eder.
 
     Operand parametreleri eksik bırakılmışsa indikatörün varsayılanları da
     hesaba katılır; aksi halde QQE gibi uzun periyotlu indikatörler yetersiz
     ısınma ile sessizce sinyal üretmez.
+
+    Not: backtest, bu sayının altındaki mumlarda sinyal **aramaz**. Bu yüzden
+    gereğinden büyük bir değer (eski `longest * 3`) özel stratejileri yılın ilk
+    ~%27'sinde işlem yapamaz hale getiriyordu; ölçüm builtin stratejiyle
+    kıyaslanamıyordu. Artık indikatörün gerçek ihtiyacı + küçük tampon kullanılır.
     """
     longest = 20
     # Çarpan/eşik türü parametreler mum sayısı gerektirmez.
@@ -678,14 +729,16 @@ def warmup_of(definition: Dict[str, Any]) -> int:
         nonlocal longest
         if isinstance(node, dict):
             if node.get("type") == "indicator":
-                spec = INDICATORS.get(node.get("id") or "")
+                indicator_id = node.get("id") or ""
+                spec = INDICATORS.get(indicator_id)
                 defaults = {p["name"]: p["default"] for p in (spec["params"] if spec else [])}
                 params = {**defaults, **(node.get("params") or {})}
+                multiplier = WARMUP_MULTIPLIER.get(indicator_id, 1)
                 for key, value in params.items():
                     if key in NON_LENGTH:
                         continue
                     if isinstance(value, (int, float)):
-                        longest = max(longest, int(value))
+                        longest = max(longest, int(value) * multiplier)
             for value in node.values():
                 visit(value)
         elif isinstance(node, list):
@@ -694,4 +747,4 @@ def warmup_of(definition: Dict[str, Any]) -> int:
 
     visit(definition.get("buy", {}))
     visit(definition.get("sell", {}))
-    return max(60, longest * 3)
+    return max(60, longest + 10)

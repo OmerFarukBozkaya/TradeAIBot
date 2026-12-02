@@ -14,12 +14,16 @@ sertifikasını kendi başına göremez. İki gerçekçi yol vardır:
    değeri bir başlığa yazılırsa (WAF kuralı gerekmez), uygulama bu başlığa
    bakarak sertifikasız isteği reddeder.
 
-Kapı yalnızca ``REMOTE_ACCESS_HOST`` içindeki hostname'lerde çalışır; yerel ağ
-(aynı LAN) erişimi varsayılan olarak serbesttir.
+Kapı varsayılan olarak **açıktır** (``REMOTE_ACCESS_MODE=key``). Yerel ağ
+(aynı LAN) erişimi serbesttir. ``REMOTE_ACCESS_HOST`` boşsa yerel ağ dışındaki
+**tüm** istekler cihaz anahtarı ister; hostname listesi verilirse yalnız o
+adresler (ve dış ağdan gelen diğer host başlıkları) kapıya takılır. Mod ve
+host listesi panelden (Ayarlar → Güvenlik) yeniden başlatmadan değiştirilebilir.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import html
@@ -135,20 +139,128 @@ def enabled_hosts() -> List[str]:
 
 
 def mode() -> str:
-    value = str(getattr(settings, "REMOTE_ACCESS_MODE", "off") or "off").strip().lower()
+    """Etkin mod: panelden kaydedilen değer > `.env` > varsayılan."""
+    value = _runtime_mode()
+    if value is None:
+        value = str(getattr(settings, "REMOTE_ACCESS_MODE", "off") or "off").strip().lower()
     if value not in {"off", "key", "cert", "cert-or-key"}:
         return "off"
     return value
 
 
+# Panel ayarları her istekte SQLite'tan okunmasın: kısa ömürlü önbellek.
+_runtime_cache: Dict[str, Any] = {"key": None, "at": 0.0, "value": {}}
+_RUNTIME_TTL = 3.0
+
+
+def _runtime_config() -> Dict[str, Any]:
+    """Panelden kaydedilen uzaktan erişim ayarları (kısa önbellekli)."""
+    try:
+        cache_key = str(getattr(db.paths, "db", ""))
+    except Exception:  # noqa: BLE001
+        cache_key = ""
+    now = time.time()
+    if (
+        _runtime_cache.get("key") == cache_key
+        and now - float(_runtime_cache.get("at") or 0.0) < _RUNTIME_TTL
+    ):
+        return _runtime_cache.get("value") or {}
+    try:
+        raw = db.get_setting("remote_access", None)
+    except Exception:  # noqa: BLE001 - DB hazır değilse env değerleri geçerli
+        raw = None
+    value = raw if isinstance(raw, dict) else {}
+    _runtime_cache.update({"key": cache_key, "at": now, "value": value})
+    return value
+
+
+def _runtime_mode() -> Optional[str]:
+    cfg = _runtime_config()
+    if "mode" not in cfg:
+        return None
+    value = str(cfg.get("mode") or "off").strip().lower()
+    return value if value in {"off", "key", "cert", "cert-or-key"} else "off"
+
+
+def set_runtime(
+    mode_value: Optional[str] = None,
+    hosts: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Uzaktan erişimi yeniden başlatmadan açar/kapatır."""
+    cfg = dict(_runtime_config())
+    if mode_value is not None:
+        value = str(mode_value).strip().lower()
+        if value not in {"off", "key", "cert", "cert-or-key"}:
+            raise ValueError("Geçersiz uzaktan erişim modu")
+        cfg["mode"] = value
+    if hosts is not None:
+        cfg["hosts"] = str(hosts).strip()
+    cfg["updated_at"] = db.utcnow()
+    db.set_setting("remote_access", cfg)
+    _runtime_cache.update({"key": None, "at": 0.0, "value": {}})
+    return cfg
+
+
+def _host_matches(host: str, pattern: str) -> bool:
+    """``*.ornek.com`` gibi joker host kalıplarını destekler."""
+    host = str(host or "").strip().lower()
+    pattern = str(pattern or "").strip().lower()
+    if not host or not pattern:
+        return False
+    if pattern == "*":
+        return True
+    if pattern.startswith("*."):
+        suffix = pattern[1:]  # ".ornek.com"
+        return host.endswith(suffix) and host != suffix.lstrip(".")
+    return host == pattern
+
+
+def enabled_hosts() -> List[str]:
+    cfg = _runtime_config()
+    if "hosts" in cfg:
+        raw = str(cfg.get("hosts") or "")
+    else:
+        raw = str(getattr(settings, "REMOTE_ACCESS_HOST", "") or "")
+    return [item.strip().lower() for item in raw.split(",") if item.strip()]
+
+
 def gate_applies(request) -> bool:
-    """Bu istek için kapı devrede mi? (mod açık + hostname listede)"""
+    """Bu istek için kapı devrede mi?
+
+    Host listesi boşsa güvenli varsayım uygulanır: **yerel ağ dışındaki**
+    (tünel dahil) tüm istekler kapıya takılır. Böylece yalnızca tüneli açmak
+    herkesin panele girmesi anlamına gelmez.
+    """
     if mode() == "off":
         return False
     hosts = enabled_hosts()
     if not hosts:
-        return False
-    return request_host(request) in hosts
+        return True
+    host = request_host(request)
+    if any(_host_matches(host, pattern) for pattern in hosts):
+        return True
+    # Liste dışındaki bir host bile dış ağdan geliyorsa kapı yine devrededir;
+    # aksi halde Host başlığını değiştiren biri kapıyı atlatabilirdi.
+    return not is_lan_request(request)
+
+
+def status() -> Dict[str, Any]:
+    """Panelin göstereceği özet: mod, host kalıpları, anahtar sayısı."""
+    try:
+        keys = list_keys()
+    except Exception:  # noqa: BLE001 - tablo henüz yoksa boş kabul et
+        keys = []
+    active = [k for k in keys if not k.get("revoked")]
+    hosts = enabled_hosts()
+    return {
+        "mode": mode(),
+        "hosts": hosts,
+        "hosts_configured": bool(hosts),
+        "allow_lan": bool(getattr(settings, "REMOTE_ALLOW_LAN", True)),
+        "keys_total": len(keys),
+        "keys_active": len(active),
+        "protected": mode() != "off",
+    }
 
 
 # --- Sertifika başlığı ----------------------------------------------------
@@ -400,6 +512,21 @@ def device_login_page(error: str = "", next_url: str = "/") -> str:
     )
 
 
+def _format_t3(value: Any) -> str:
+    """ISO tarihini gün.ay.yıl saat:dakika (UTC+3) olarak yazar."""
+    if not value:
+        return "—"
+    text = str(value).strip()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        local = parsed.astimezone(timezone(timedelta(hours=3)))
+        return local.strftime("%d.%m.%Y %H:%M")
+    except (ValueError, TypeError):
+        return text
+
+
 def setup_page(
     keys: List[Dict[str, Any]],
     new_key: str = "",
@@ -417,7 +544,8 @@ def setup_page(
             if item.get("revoked")
             else '<span class="ok">aktif</span>'
         )
-        used = html.escape(str(item.get("last_used_at") or "—"))
+        used = html.escape(_format_t3(item.get("last_used_at")))
+        created = html.escape(_format_t3(item.get("created_at")))
         revoke = (
             ""
             if item.get("revoked")
@@ -429,8 +557,8 @@ def setup_page(
         )
         rows += (
             f"<li><b>{html.escape(str(item.get('name')))}</b> · {state}<br>"
-            f'<span class="muted">oluşturuldu {html.escape(str(item.get("created_at") or ""))}'
-            f" · son kullanım {used}</span>{revoke}</li>"
+            f'<span class="muted">Oluşturuldu: {created} (UTC+3)'
+            f" · Son kullanım: {used}</span>{revoke}</li>"
         )
     if not rows:
         rows = '<li class="muted">Henüz cihaz anahtarı yok.</li>'
@@ -440,6 +568,8 @@ def setup_page(
         '<p class="muted">Telefonda <code>/device-login</code> adresini açıp bu '
         "anahtarı yazın. Sayfayı yenilerseniz anahtar bir daha görünmez; "
         "gerekirse yenisini oluşturun.</p>"
+        f'<p><a href="data:text/plain;charset=utf-8,{html.escape(new_key)}" '
+        'download="tradeai-cihaz-anahtari.txt"><b>Anahtarı cihaza indir (.txt)</b></a></p>'
         if new_key
         else ""
     )

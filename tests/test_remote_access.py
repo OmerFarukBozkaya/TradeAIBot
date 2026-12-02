@@ -61,27 +61,43 @@ def gate(monkeypatch):
 
 
 # --- Kapsam ---------------------------------------------------------------
-def test_other_hostnames_are_untouched(gate):
-    """Kural yalnızca hedef hostname'de; başka siteler etkilenmez."""
-    req = FakeRequest(headers={"host": "baska.ornek.com"}, client_ip="203.0.113.9")
+def test_other_hostnames_on_lan_are_untouched(gate):
+    """Yerel ağda farklı hostname'e giden istek etkilenmez."""
+    req = FakeRequest(headers={"host": "baska.ornek.com"}, client_ip="192.168.1.9")
     allowed, reason = ra.check(req)
     assert allowed is True
-    assert reason == "other-host"
 
 
-def test_gate_off_by_default(monkeypatch):
+def test_external_request_cannot_bypass_with_host_header(gate):
+    """Dış ağdan Host başlığını değiştirmek kapıyı atlatmamalı."""
+    req = FakeRequest(headers={"host": "baska.ornek.com"}, client_ip="203.0.113.9")
+    assert ra.check(req)[0] is False
+
+
+def test_gate_can_be_turned_off_explicitly(monkeypatch):
     monkeypatch.setattr(ra.settings, "REMOTE_ACCESS_MODE", "off")
     monkeypatch.setattr(ra.settings, "REMOTE_ACCESS_HOST", HOST)
     req = FakeRequest(headers={"host": HOST}, client_ip="203.0.113.9")
     assert ra.check(req) == (True, "off")
 
 
-def test_gate_needs_hostname_configured(monkeypatch):
-    """Hostname boşsa kimse kilitlenmesin (yanlış yapılandırma koruması)."""
+def test_empty_hostname_still_protects_remote(monkeypatch):
+    """Host listesi boşsa yerel ağ dışı engellenir; yalnız tüneli açmak yetmez."""
     monkeypatch.setattr(ra.settings, "REMOTE_ACCESS_MODE", "key")
     monkeypatch.setattr(ra.settings, "REMOTE_ACCESS_HOST", "")
+    remote = FakeRequest(headers={"host": HOST}, client_ip="203.0.113.9")
+    assert ra.check(remote)[0] is False
+    lan = FakeRequest(headers={"host": HOST}, client_ip="192.168.1.20")
+    assert ra.check(lan) == (True, "lan")
+
+
+def test_hostname_wildcard_is_supported(monkeypatch):
+    monkeypatch.setattr(ra.settings, "REMOTE_ACCESS_MODE", "key")
+    monkeypatch.setattr(ra.settings, "REMOTE_ACCESS_HOST", "*.studiowl.com.tr")
     req = FakeRequest(headers={"host": HOST}, client_ip="203.0.113.9")
-    assert ra.check(req)[0] is True
+    assert ra.gate_applies(req) is True
+    other = FakeRequest(headers={"host": "baska.ornek.com"}, client_ip="192.168.1.9")
+    assert ra.gate_applies(other) is False
 
 
 # --- Yerel ağ vs uzak -----------------------------------------------------
@@ -109,6 +125,19 @@ def test_tunnel_request_from_docker_ip_is_not_lan(gate):
 def test_public_ip_direct_request_denied(gate):
     req = FakeRequest(headers={"host": HOST}, client_ip="203.0.113.9")
     assert ra.check(req)[0] is False
+
+
+def test_runtime_settings_override_env(db_ready, monkeypatch):
+    """Panelden seçilen mod/host yeniden başlatmadan geçerli olur."""
+    monkeypatch.setattr(ra.settings, "REMOTE_ACCESS_MODE", "off")
+    monkeypatch.setattr(ra.settings, "REMOTE_ACCESS_HOST", "")
+    ra.set_runtime(mode_value="key", hosts="panel.ornek.com, *.studiowl.com.tr")
+    assert ra.mode() == "key"
+    assert ra.enabled_hosts() == ["panel.ornek.com", "*.studiowl.com.tr"]
+    assert ra.status()["protected"] is True
+    # Geçersiz mod reddedilir.
+    with pytest.raises(ValueError):
+        ra.set_runtime(mode_value="hepsi")
 
 
 # --- Cihaz anahtarı -------------------------------------------------------
@@ -205,6 +234,21 @@ def test_denied_page_is_turkish_and_has_no_leaks():
     assert "tk_" not in page
 
 
+def test_timestamps_render_in_turkey_time(db_ready):
+    """Anahtar tarihleri gün.ay.yıl saat:dakika ve UTC+3 olarak yazılır."""
+    raw, meta = ra.create_key("Telefon")
+    html = ra.setup_page(ra.list_keys(), new_key=raw, csrf="abc")
+    assert "Oluşturuldu:" in html
+    assert "(UTC+3)" in html
+    # ISO damgası ham hâliyle gösterilmez; biçimlenmiş tarih görünür.
+    assert meta["created_at"] not in html
+    import re
+
+    assert re.search(r"\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}", html)
+    assert ra._format_t3("2026-12-03T10:05:00+00:00") == "03.12.2026 13:05"
+    assert ra._format_t3(None) == "—"
+
+
 def test_setup_page_shows_key_once_and_revoke(db_ready):
     raw, meta = ra.create_key("Telefon")
     html = ra.setup_page(ra.list_keys(), new_key=raw, csrf="abc")
@@ -213,6 +257,8 @@ def test_setup_page_shows_key_once_and_revoke(db_ready):
     assert meta["name"] in html
     assert "/setup/device/revoke" in html
     assert 'name="csrf" value="abc"' in html
+    # Anahtarı cihaza indirme bağlantısı.
+    assert "tradeai-cihaz-anahtari.txt" in html
     # Anahtar gösterilmezse sayfada olmamalı.
     assert raw not in ra.setup_page(ra.list_keys(), csrf="abc")
 

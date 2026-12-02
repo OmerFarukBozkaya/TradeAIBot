@@ -76,15 +76,16 @@ Kripto para analizi, backtest, tarama ve otomatik alım-satım için **web aray�
 Paneli internete açmadan, **yalnızca yetkili cihazlardan** erişmek için:
 
 - Modemde **port açmadan** `cloudflared` tüneli (yalnız dışa bağlantı).
-- **Backend kapısı** (`REMOTE_ACCESS_MODE=key`): dış ağdan gelen istekte cihaz
-  anahtarı yoksa **hiçbir sayfa/API açılmaz**; Türkçe "Buraya erişim
-  yetkiniz yok" uyarısı döner. **Cloudflare'de WAF/Client Certificate kuralı
-  gerekmez.**
-- Yerel ağda oturum açıp `Ayarlar → Güvenlik → Cihaz anahtarlarını yönet`
-  (veya `/setup/device`) ile anahtar üretilir; telefonda bir kez
-  `/device-login`'de girilir, 1 yıl hatırlanır.
-- Kapı **yalnızca `REMOTE_ACCESS_HOST`** içindeki hostname'de çalışır; başka
-  siteler ve yerel ağ etkilenmez.
+- **Backend kapısı** (`REMOTE_ACCESS_MODE=key`, varsayılan): dış ağdan gelen
+  istekte cihaz anahtarı yoksa **hiçbir sayfa/API açılmaz**; Türkçe "Buraya
+  erişim yetkiniz yok" uyarısı döner. **Cloudflare'de WAF/Client Certificate
+  kuralı gerekmez.**
+- `REMOTE_ACCESS_HOST` boşsa yerel ağ dışındaki **tüm** istekler anahtar ister;
+  yalnızca tüneli açmak herkesin girmesi anlamına gelmez. İstersen
+  `tradeai.ornek.com` veya `*.ornek.com` gibi alan adlarıyla sınırla.
+- Yerel ağda oturum açıp `Ayarlar → Güvenlik → Uzaktan erişim` bölümünden
+  anahtar üretilir; yeni anahtar otomatik olarak **.txt dosyası** indirilir,
+  telefonda `/device-login` adresinde girilir ve 1 yıl hatırlanır.
 - İsteğe bağlı: istemci sertifikası (1 Transform Rule) veya Cloudflare Access
   e-posta OTP ile ikinci faktör.
 
@@ -400,6 +401,15 @@ Strateji, güvenli bir JSON DSL olarak saklanır; `eval` kullanılmaz.
 - Tüm indikatör çıktıları giriş uzunluğuna normalize edilir.
 - Değerlendirme her zaman **kapanmış mum** üzerinde yapılır.
 - Backtest ve canlı bot **aynı derleyiciyi** kullanır (parity testi).
+- Kapanış zirvesi/dibi için **HHV / LLV** indikatörleri vardır; Donchian
+  high/low kullanır, HHV/LLV ise kapanış kırılımı stratejileri içindir.
+- Isınma süresi indikatörün gerçek ihtiyacına göre hesaplanır (EMA200 → 210
+  mum). Eski `× 3` kuralı backtestin ilk 100 gününü atlıyordu; düzeltildi.
+
+> **Ölçülen en iyi yapı hâlâ hazır `TrendRider` 4h Seçkin'dir (ort. +%98/yıl).**
+> Paneldeki DSL ile kurulan 8 kapanış kırılımı varyantı en iyi +%75,4 üretti;
+> bu yüzden önerilen preset değiştirilmedi. `Kapanış Kırılımı 4h` kütüphanede
+> düzenlenebilir bir başlangıç şablonu olarak durur.
 
 ### Strateji yönetimi: düzenle, kopyala, arşivle, sil
 
@@ -409,6 +419,7 @@ Kütüphanedeki her kartta işlem düğmeleri vardır:
 |---|---|
 | **Düzenle** | Görsel kuralları açar (hazır stratejilerde kopya oluşturur). |
 | **Backtest** | Seçili periyotta geçmiş testi çalıştırır. |
+| **Bot oluştur** | Bot formunu bu strateji seçili açar; periyot, önerilen coin listesi ve ölçülmüş risk bloğu önceden dolar. |
 | **Kopyala** | Aynı tanımdan yeni bir strateji üretir. |
 | **Arşivle / Aktifleştir** | Listeden gizler/gösterir; kayıt korunur. |
 | **Sil** | **Kalıcı silme.** Strateji, sürüm geçmişi ve backtest kayıtları silinir. Geri alınamaz. |

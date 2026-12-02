@@ -335,3 +335,73 @@ def test_period_is_stored_in_bot_row(temp_db):
     _create(cash=800, portfolio=False, risk=4, period="2h")
     rows = db.rows("SELECT * FROM bots")
     assert all(row["period"] == "2h" for row in rows)
+
+
+# --- Özel (kullanıcı) stratejili preset ------------------------------------
+def _simple_definition(name="Test Ozel"):
+    ema = {"type": "indicator", "id": "EMA", "params": {"length": 20},
+           "output": "value"}
+    close = {"type": "price", "field": "close"}
+    return {
+        "name": name,
+        "buy": {"logic": "AND", "conditions": [
+            {"left": close, "op": "gt", "right": ema}]},
+        "sell": {"logic": "AND", "conditions": [
+            {"left": close, "op": "lt", "right": ema}]},
+    }
+
+
+def test_custom_preset_pins_strategy_spec(temp_db, monkeypatch):
+    from app.strategies import service
+
+    item = service.create_custom(_simple_definition())
+    preset = dict(bots_api.RECOMMENDED_PRESETS["4h-seckin"])
+    preset["strategy"] = {"type": "custom", "id": item["id"]}
+    monkeypatch.setitem(bots_api.RECOMMENDED_PRESETS, "4h-ozel-test", preset)
+
+    result = _create(cash=1000, period="4h-ozel-test")
+
+    config = json.loads(db.rows("SELECT * FROM bots")[0]["config_json"])
+    spec = config["strategies"][0]
+    assert spec["type"] == "custom"
+    assert spec["id"] == item["id"]
+    assert spec["version"] == 1
+    assert spec["name"] == "Test Ozel"
+    assert result["strategy"] == "Test Ozel"
+
+
+def test_custom_preset_without_strategy_is_rejected(temp_db, monkeypatch):
+    preset = dict(bots_api.RECOMMENDED_PRESETS["4h-seckin"])
+    preset["strategy"] = {"type": "custom", "id": "custom_yok"}
+    monkeypatch.setitem(bots_api.RECOMMENDED_PRESETS, "4h-ozel-test", preset)
+
+    with pytest.raises(HTTPException) as exc:
+        _create(cash=1000, period="4h-ozel-test")
+    assert exc.value.status_code == 400
+
+
+def test_custom_preset_resolves_by_name_when_id_changed(temp_db, monkeypatch):
+    """Kimlik değişse bile preset adla çalışır (kütüphane yeniden kurulumu)."""
+    from app.strategies import service
+
+    item = service.create_custom(_simple_definition("Adla Bulunan"))
+    preset = dict(bots_api.RECOMMENDED_PRESETS["4h-seckin"])
+    preset["strategy"] = {"type": "custom", "id": "custom_artik_yok",
+                          "name": "Adla Bulunan"}
+    monkeypatch.setitem(bots_api.RECOMMENDED_PRESETS, "4h-ozel-test", preset)
+
+    result = _create(cash=1000, period="4h-ozel-test")
+
+    config = json.loads(db.rows("SELECT * FROM bots")[0]["config_json"])
+    assert config["strategies"][0]["id"] == item["id"]
+    assert result["strategy"] == "Adla Bulunan"
+
+
+def test_custom_preset_unknown_name_is_rejected(temp_db, monkeypatch):
+    preset = dict(bots_api.RECOMMENDED_PRESETS["4h-seckin"])
+    preset["strategy"] = {"type": "custom", "name": "Olmayan Strateji"}
+    monkeypatch.setitem(bots_api.RECOMMENDED_PRESETS, "4h-ozel-test", preset)
+
+    with pytest.raises(HTTPException) as exc:
+        _create(cash=1000, period="4h-ozel-test")
+    assert exc.value.status_code == 400

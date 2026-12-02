@@ -97,6 +97,60 @@ def _builtin_label(name: str) -> str:
     return name
 
 
+def _find_custom(spec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Özel stratejiyi kimlikle, bulunamazsa adla arar.
+
+    Kütüphaneden içe aktarılan stratejinin kimliği sabittir; ancak kullanıcı
+    stratejiyi panelden silip yeniden oluşturursa kimlik değişir. Ad yedeği
+    preset'in çalışmaya devam etmesini sağlar.
+    """
+    item = get_custom(str(spec.get("id") or ""))
+    if item:
+        return item
+    wanted = str(spec.get("name") or "").strip().lower()
+    if not wanted:
+        return None
+    from app.strategies.service import list_custom
+
+    for candidate in list_custom(include_archived=False):
+        if str(candidate.get("name") or "").strip().lower() == wanted:
+            return candidate
+    return None
+
+
+def _strategy_spec(strategy: Any) -> Dict[str, Any]:
+    """Preset'teki strateji tanımını bot konfigürasyonu biçimine çevirir.
+
+    Presetler hazır (``"TrendRider"``) veya özel (``{"type": "custom",
+    "id": ...}``) strateji kullanabilir. Özel strateji tanımı burada
+    çözümlenir; böylece bot oluşturulurken sürüm sabitlenir.
+    """
+    if isinstance(strategy, dict):
+        spec = dict(strategy)
+    else:
+        spec = {"type": "builtin", "name": str(strategy or "TrendRider")}
+    kind = spec.get("type") or spec.get("kind") or "builtin"
+    if kind == "custom":
+        item = _find_custom(spec)
+        if not item:
+            raise HTTPException(
+                400,
+                "Özel strateji bulunamadı: "
+                f"{spec.get('id') or spec.get('name')}",
+            )
+        spec = {
+            "type": "custom",
+            "id": item["id"],
+            "version": item["version"],
+            "name": item["name"],
+            "label": item["name"],
+        }
+    else:
+        name = spec.get("name") or "TrendRider"
+        spec = {"type": "builtin", "name": name, "label": _builtin_label(name)}
+    return spec
+
+
 # Ölçülmüş 4h kurulumu (docs/STRATEGY_4H.md). Dashboard'daki "Önerilen
 # Botlar" düğmesi bu değerlerle bot oluşturur.
 RECOMMENDED_COINS = [
@@ -378,18 +432,12 @@ def _recommended_config(
     risk: Dict[str, Any],
     coin_meta: Optional[Dict[str, Any]] = None,
     period: str = "4h",
-    strategy: str = "TrendRider",
+    strategy: Any = "TrendRider",
     filters: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     config: Dict[str, Any] = {
         "period": period,
-        "strategies": [
-            {
-                "type": "builtin",
-                "name": strategy,
-                "label": _builtin_label(strategy),
-            }
-        ],
+        "strategies": [_strategy_spec(strategy)],
         "coins": list(coins),
         "cash": round(float(cash), 8),
         "asset_class": "crypto",
@@ -1081,13 +1129,22 @@ async def create_recommended_bots(body: RecommendedBotsBody):
 
     # Strateji seçimi: agresif mod coinin kendi rejim filtresini kaldırır.
     # BTC rejim filtresi her durumda açık kalır (ayı piyasasında alım yok).
-    strategy_name = "TrendRiderLoose" if body.aggressive else "TrendRider"
+    # Preset özel (kullanıcı) strateji de kullanabilir; tanımı burada çözülür.
+    if body.aggressive:
+        strategy_spec: Dict[str, Any] = {
+            "type": "builtin", "name": "TrendRiderLoose"
+        }
+    else:
+        strategy_spec = _strategy_spec(preset.get("strategy") or "TrendRider")
 
     # Strateji gerçekten kurulabiliyor mu? (kod güncellemelerinde erken uyarı)
     try:
-        build_evaluator({"type": "builtin", "name": strategy_name})
+        build_evaluator(strategy_spec)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(400, f"{strategy_name} yüklenemedi: {exc}")
+        raise HTTPException(
+            400, f"{strategy_spec.get('label') or strategy_spec.get('name')} "
+                 f"yüklenemedi: {exc}"
+        )
 
     from app import risk as risk_rules
 
@@ -1126,7 +1183,7 @@ async def create_recommended_bots(body: RecommendedBotsBody):
             now = db.utcnow()
             config = _recommended_config(
                 coins, cash, risk, coin_meta, period=period,
-                strategy=strategy_name, filters=preset.get("filters"),
+                strategy=strategy_spec, filters=preset.get("filters"),
             )
             if body.liquidate_on_start:
                 config["liquidate_on_start"] = True
@@ -1155,7 +1212,7 @@ async def create_recommended_bots(body: RecommendedBotsBody):
             "period": period,
             "portfolio": True,
             "aggressive": bool(body.aggressive),
-            "strategy": strategy_name,
+            "strategy": strategy_spec.get("label") or strategy_spec.get("name"),
             "coins": coins,
             "per_bot": round(cash, 8),
             "risk": risk,
@@ -1172,7 +1229,7 @@ async def create_recommended_bots(body: RecommendedBotsBody):
         bot_id = f"bot_{uuid.uuid4().hex[:10]}"
         now = db.utcnow()
         config = _recommended_config(
-            [coin], per_bot, risk, period=period, strategy=strategy_name,
+            [coin], per_bot, risk, period=period, strategy=strategy_spec,
             filters=preset.get("filters"),
         )
         if body.liquidate_on_start:
@@ -1200,7 +1257,7 @@ async def create_recommended_bots(body: RecommendedBotsBody):
         "period": period,
         "portfolio": False,
         "aggressive": bool(body.aggressive),
-        "strategy": strategy_name,
+        "strategy": strategy_spec.get("label") or strategy_spec.get("name"),
         "coins": coins,
         "per_bot": round(per_bot, 8),
         "risk": risk,
@@ -1606,3 +1663,4 @@ def bot_live_chart(bot_id: str, candles: int = Query(default=150, ge=20, le=400)
             "candles_held": position.get("candles"),
         },
     }
+

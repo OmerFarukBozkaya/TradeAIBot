@@ -291,7 +291,41 @@ momentum sıralaması eklemek sadece iyi fırsatları kaçırtıyor. 120-mum
 sıralaması (+%97,6) neredeyse zararsız — yani sıralama çok uzun ufukta
 etkisiz, kısa ufukta zararlı.
 
-## Genel sonuç: 10 tur, 65+ varyant, hepsi reddedildi
+## Tur 11-12: panelde düzenlenebilir özel stratejiler (DSL)
+
+Panelin özel strateji motoru (DSL) ile TrendRider'ın birebir kopyası ve 7
+alternatif kuruldu. İlk ölçümde kopya, referansın **yarısı** kadar getiri
+üretti (+%47,8 vs +%98,0). Sebep strateji değil, **ölçüm hatasıydı**:
+
+- `warmup_of` ısınma süresini `en uzun parametre × 3` hesaplıyordu.
+- EMA200'lük bir stratejide bu **600 mum = 100 gün** demek; backtest her yılın
+  ilk ~%27'sinde hiç işlem açmıyordu.
+- Düzeltme: `en uzun parametre + 10` (EMA200 → 210 mum). Yalnızca kademeli
+  QQE_MOD `× 3` çarpanını korur.
+
+Düzeltmeden sonra aynı adaylar (16 coin, 4h, 12 pozisyon × %12, risk %5):
+
+| Aday | 2022 | 2023 | 2024 | 2025 | Ort. | En kötü yıl | DD |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **TrendRider (hazır)** | %0 | +%169 | +%204 | +%19 | **+%98,0** | %0 | %36,7 |
+| Kapanış kırılımı 40 (kopya) | +%1,4 | +%69 | +%212 | +%19 | +%75,4 | +%1,4 | %35,4 |
+| Kapanış kırılımı 40 (kesişim) | −%5,8 | +%52 | +%210 | +%21 | +%69,4 | −%5,8 | %35,6 |
+| Kapanış kırılımı 20 | +%3,9 | +%58 | +%146 | +%0,5 | +%52,1 | +%0,5 | %31,4 |
+| Kapanış kırılımı 30 | −%2,6 | +%78 | +%206 | +%17 | +%74,3 | −%2,6 | %34,4 |
+| Kapanış kırılımı 55 | −%1,0 | +%48 | +%212 | +%17 | +%69,2 | −%1,0 | %37,4 |
+| Kırılım 40 + ADX 25 | +%2,7 | +%58 | +%215 | +%19 | +%73,7 | +%2,7 | %34,4 |
+| Kırılım 40 + ADX 12 | +%1,5 | +%57 | +%212 | +%19 | +%72,3 | +%1,5 | %35,4 |
+
+Hiçbiri +%108 eşiğini geçmedi. En iyi özel aday (+%75,4) referansın
+**22,6 puan** altında. Fark ölçüm hatası değil: hazır motor "sinyalin başladığı
+mumda" alırken DSL koşul sağlandıkça alıyor; 2023'te bu, aynı coinde
+stop sonrası daha kötü fiyattan tekrar girişe yol açıyor (2024'te tersi).
+
+Sonuç: **en yüksek başarılı strateji değişmedi — TrendRider 4h Seçkin
+(ort. +%98,0)**. Özel strateji motoru artık adil ölçülüyor ve panelden
+düzenlenip tek tıkla bota dönüştürülebiliyor.
+
+## Genel sonuç: 12 tur, 70+ varyant, hepsi reddedildi
 
 | Tur | Açı | En iyi | Eşik |
 |---|---|---:|---:|
@@ -305,17 +339,18 @@ etkisiz, kısa ufukta zararlı.
 | 8 | Stop/trailing matrisi (10 varyant) | +%98,6 | +%108 |
 | 9 | Üst zaman dilimi onayı (5 varyant) | +%76,2 | +%108 |
 | 10 | Yatay kesit momentum + mutlak momentum (10 varyant) | +%97,6 | +%108 |
+| 11-12 | Panel DSL: kapanış kırılımı ailesi (8 varyant) | +%75,4 | +%108 |
 
 **Yorum:** +%98,0 bu strateji ailesinin pratik tavanı. Tekrar eden desen:
 her koruma eklemesi 2022'yi düzeltip 2023'ü yarıya indiriyor; her gevşetme
 tersini yapıyor. Yapı **yerel optimumda** oturuyor.
 
 Bu, +10 puanlık eşiğin bu evrende ulaşılamaz olduğunu gösterir. Daha fazla
-deneme **overfit** üretmeye başlar (65 varyant denedikten sonra).
+deneme **overfit** üretmeye başlar (70+ varyant denedikten sonra).
 
 ## Doğrulama: walk-forward (yapıldı)
 
-Soru: +%98 gerçek mi, yoksa 65 varyantlık seçim yanlılığı mı?
+Soru: +%98 gerçek mi, yoksa 70+ varyantlık seçim yanlılığı mı?
 
 Yöntem (`scripts/walk_forward_portfolio.py`): her yıl için **yalnızca önceki**
 yıllarda 16 kombinasyonluk ızgarayı dene, en iyisini seç, **sonraki** yılda

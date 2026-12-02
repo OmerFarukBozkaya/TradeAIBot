@@ -209,3 +209,25 @@ def test_invalid_file_is_reported_not_raised(tmp_path):
 
     assert len(report["errors"]) == 1
     assert report["errors"][0]["file"] == "bozuk--custom_x.json"
+
+
+def test_repo_library_strategies_are_valid():
+    """Repo kütüphanesindeki her strateji doğrulanır ve derlenir.
+
+    Kütüphane dosyaları doğrudan panele yükleniyor; bozuk bir tanım sessizce
+    içe aktarılmasın diye burada erken yakalanır.
+    """
+    from pathlib import Path
+
+    from app.strategies.compiler import compile_strategy, validate_definition
+
+    root = Path(__file__).resolve().parent.parent / "library" / "strategies"
+    files = sorted(root.glob("*.json"))
+    assert files, "kütüphanede strateji dosyası yok"
+    for path in files:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        definition = payload.get("definition") or {}
+        errors = validate_definition(definition)
+        assert not errors, f"{path.name}: {errors}"
+        strategy = compile_strategy(definition, payload.get("id") or "lib")
+        assert strategy.warmup >= 1

@@ -137,6 +137,62 @@ def test_warmup_accounts_for_indicator_defaults():
     assert warmup_of(definition) >= 150
 
 
+def test_warmup_of_ema200_is_not_inflated():
+    """EMA200'lük strateji 600 değil ~210 mum ısınmalı.
+
+    Eski `longest * 3` kuralı, 4h backtestte yılın ilk 100 gününü atlıyordu;
+    özel stratejiler builtin karşısında haksız biçimde düşük ölçülüyordu.
+    """
+    from app.strategies.registry import warmup_of
+
+    definition = {
+        "name": "EMA200",
+        "buy": {
+            "logic": "AND",
+            "conditions": [
+                {
+                    "left": {"type": "price", "field": "close"},
+                    "op": "gt",
+                    "right": {
+                        "type": "indicator",
+                        "id": "EMA",
+                        "params": {"length": 200},
+                        "output": "value",
+                    },
+                }
+            ],
+        },
+        "sell": {"logic": "AND", "conditions": []},
+    }
+    assert warmup_of(definition) == 210
+
+
+def test_warmup_of_simple_strategy_is_floor():
+    from app.strategies.registry import warmup_of
+
+    definition = {
+        "name": "RSI",
+        "buy": {
+            "logic": "AND",
+            "conditions": [
+                {
+                    "left": {
+                        "type": "indicator",
+                        "id": "RSI",
+                        "params": {"length": 14},
+                        "output": "value",
+                    },
+                    "op": "lt",
+                    "right": {"type": "constant", "value": 30},
+                }
+            ],
+        },
+        "sell": {"logic": "AND", "conditions": []},
+    }
+    # Kısa periyotlu stratejilerde taban 60 mumdur.
+    assert warmup_of(definition) == 60
+
+
 def test_strategy_with_t3_and_qqe_compiles():
     definition = {
         "name": "T3 + QQE",
